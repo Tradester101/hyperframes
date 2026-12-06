@@ -1,6 +1,14 @@
 // @vitest-environment node
 // fallow-ignore-file code-duplication
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -24,10 +32,10 @@ vi.mock("../history/blobStore", async (importOriginal) => {
       const store = await real.openBlobStore(dir);
       return {
         ...store,
-        put: async (path: string) => {
-          if (path.endsWith(".mp4")) await mediaCopy.held;
-          return store.put(path);
-        },
+        put: (async (path, ...rest) => {
+          if (path.endsWith(".bin")) await mediaCopy.held;
+          return store.put(path, ...rest);
+        }) satisfies typeof store.put,
       };
     },
   };
@@ -228,6 +236,21 @@ describe("history routes", () => {
     expect((await call(`/blob/${encodeURIComponent(outsideHistory)}`)).status).toBe(404);
   });
 
+  // fails without the fix: the redo of an undo that kept its file changes no file, so it named no paths.
+  it("name the file a redo of a kept upload will write", async () => {
+    const { projectDir, history, call } = await demoProject();
+    const you = { kind: "person", name: "You" } as const;
+    mkdirSync(join(projectDir, "assets"));
+    writeFileSync(join(projectDir, "assets/song.mp3"), "mp3");
+    await history.claim(you, "Uploaded", ["assets/song.mp3"]);
+    writeFileSync(join(projectDir, "index.html"), '<audio src="assets/song.mp3"></audio>');
+    await history.claim({ kind: "agent", name: "Agent" }, "Music", ["index.html"]);
+    expect(await history.step("back", you)).toMatchObject({ ok: true });
+    expect(await (await call("")).json()).toMatchObject({
+      forward: { label: "Undid: Uploaded", paths: ["assets/song.mp3"] },
+    });
+  });
+
   it("name what Cmd+Z and Cmd+Shift+Z would revert next", async () => {
     const { projectDir, call } = await demoProject();
     expect(await (await call("")).json()).toMatchObject({ back: null, forward: null });
@@ -410,7 +433,7 @@ describe("history routes", () => {
     let finishCopy = () => {};
     mediaCopy.held = new Promise<void>((resolve) => (finishCopy = resolve));
     const { projectDir, file, put, post, histories } = lazyHistoryProject();
-    writeFileSync(join(projectDir, "clip.mp4"), Buffer.alloc(4 * 1024 ** 2, 7));
+    writeFileSync(join(projectDir, "clip.bin"), Buffer.alloc(4 * 1024 ** 2, 7));
 
     // The copy stays held until finishCopy, so a save or claim that waited on it never returns.
     expect((await put("B")).status).toBe(200);
@@ -420,7 +443,7 @@ describe("history routes", () => {
 
     finishCopy();
     const history = (await histories.get(projectDir))!;
-    await vi.waitFor(() => expect(history.peek(START)).toHaveProperty(["clip.mp4"]), {
+    await vi.waitFor(() => expect(history.peek(START)).toHaveProperty(["clip.bin"]), {
       timeout: 10_000,
     });
     await history.flush();
@@ -431,12 +454,12 @@ describe("history routes", () => {
     let finishCopy = () => {};
     mediaCopy.held = new Promise<void>((resolve) => (finishCopy = resolve));
     const { projectDir, api, post } = lazyHistoryProject();
-    const clip = join(projectDir, "clip.mp4");
+    const clip = join(projectDir, "clip.bin");
     const original = Buffer.alloc(4 * 1024 ** 2, 7);
     writeFileSync(clip, original);
     await post("/claim", { label: "Nothing", paths: [] });
 
-    const written = await api.request("/projects/demo/files/clip.mp4", {
+    const written = await api.request("/projects/demo/files/clip.bin", {
       method: "PUT",
       body: Buffer.alloc(4 * 1024 ** 2, 9),
       headers: { "If-Match": fileContentVersion(original) },
@@ -445,8 +468,8 @@ describe("history routes", () => {
     finishCopy();
     const claimed = await post("/claim", {
       label: "Replace clip",
-      paths: ["clip.mp4"],
-      overwrote: { "clip.mp4": fileContentVersion(original) },
+      paths: ["clip.bin"],
+      overwrote: { "clip.bin": fileContentVersion(original) },
     });
     expect(((await claimed.json()) as { claimed: unknown }).claimed).not.toBeNull();
 
@@ -474,6 +497,29 @@ describe("history routes", () => {
     expect(entries[0].targets).toEqual([
       { file: "index.html", id: "title", selector: ".title", selectorIndex: 0 },
       { file: "index.html", selector: ".word" },
+    ]);
+  });
+
+  it("keeps a target's layer name, trimmed and capped, and never as its only identity", async () => {
+    const { projectDir, call } = await demoProject();
+    writeFileSync(join(projectDir, "index.html"), "B");
+    await call("/claim", {
+      label: "Move layer",
+      paths: ["index.html"],
+      targets: [
+        { file: "index.html", id: "title", name: "  Title  " },
+        { file: "index.html", id: "long", name: "x".repeat(500) },
+        { file: "index.html", id: "empty", name: "   " },
+        { file: "index.html", id: "typed", name: 7 },
+        { file: "index.html", name: "Nameless but no identity" },
+      ],
+    });
+    const { entries } = await (await call("")).json();
+    expect(entries[0].targets).toEqual([
+      { file: "index.html", id: "title", name: "Title" },
+      { file: "index.html", id: "long", name: "x".repeat(200) },
+      { file: "index.html", id: "empty" },
+      { file: "index.html", id: "typed" },
     ]);
   });
 
@@ -644,4 +690,24 @@ it("checkpoints pending writes without closing an agent window", async () => {
   await window.close();
   expect(history.list()).toHaveLength(2);
   expect(history.list().at(-1)?.who).toEqual(who);
+});
+
+it("refuses an empty start restore with 409 and leaves files intact", async () => {
+  const projectDir = tempDir("hf-history-empty-start-");
+  const history = await openProjectHistory({
+    projectDir,
+    historyRoot: tempDir("hf-history-root-"),
+  });
+  cleanup.push(() => history.close());
+  const call = apiFor(projectDir, history);
+  writeFileSync(join(projectDir, "index.html"), "A");
+  writeFileSync(join(projectDir, "notes.html"), "N");
+  await history.checkpoint();
+  const response = await call("/restore", { point: "start" });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    error: "Restoring this point would remove every file in this project, so nothing was changed.",
+  });
+  expect(readFileSync(join(projectDir, "index.html"), "utf-8")).toBe("A");
+  expect(readFileSync(join(projectDir, "notes.html"), "utf-8")).toBe("N");
 });

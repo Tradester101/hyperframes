@@ -15,16 +15,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import {
+  _setDownloadFetchForTests,
   assertPublicHttpsUrl,
   downloadToTemp,
+  fetchPublicHttpsBytes,
   fetchPublicHttpsText,
   UrlDownloadError,
 } from "./urlDownloader.js";
+
+const stubFetch = (replacement: unknown): void =>
+  _setDownloadFetchForTests(replacement as Parameters<typeof _setDownloadFetchForTests>[0]);
 
 const fsRaceControls = vi.hoisted(() => ({
   deleteBeforeLstatPath: undefined as string | undefined,
   deleteInjectedWinnerBeforeLstatPath: undefined as string | undefined,
   injectRaceAtLinkPath: undefined as string | undefined,
+  failLinkWith: undefined as string | undefined,
   deleteBeforeReadPath: undefined as string | undefined,
   replaceStaleLockAfterObservationPath: undefined as string | undefined,
   replaceLockOnReleasePath: undefined as string | undefined,
@@ -72,6 +78,11 @@ vi.mock("fs", async (importOriginal) => {
       if (destination === fsRaceControls.injectRaceAtLinkPath) {
         fsRaceControls.injectRaceAtLinkPath = undefined;
         actual.writeFileSync(destination, "concurrent-winner");
+      }
+      if (fsRaceControls.failLinkWith) {
+        throw Object.assign(new Error("hard links are not supported"), {
+          code: fsRaceControls.failLinkWith,
+        });
       }
       return Reflect.apply(actual.linkSync, actual, args);
     }) as typeof actual.linkSync,
@@ -148,9 +159,11 @@ afterEach(() => {
   heldDeadlines.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  _setDownloadFetchForTests();
   fsRaceControls.deleteBeforeLstatPath = undefined;
   fsRaceControls.deleteInjectedWinnerBeforeLstatPath = undefined;
   fsRaceControls.injectRaceAtLinkPath = undefined;
+  fsRaceControls.failLinkWith = undefined;
   fsRaceControls.deleteBeforeReadPath = undefined;
   fsRaceControls.replaceStaleLockAfterObservationPath = undefined;
   fsRaceControls.replaceLockOnReleasePath = undefined;
@@ -280,7 +293,7 @@ describe("fetchPublicHttpsText", () => {
         headers: { location: "https://169.254.169.254/latest/meta-data/" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     await expect(
       fetchPublicHttpsText("https://styles.example/fonts.css", { maxBytes: 1024 }),
@@ -299,7 +312,7 @@ describe("fetchPublicHttpsText", () => {
         cancelled = true;
       },
     });
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+    stubFetch(vi.fn().mockResolvedValue(new Response(body)));
 
     await expect(
       fetchPublicHttpsText("https://styles.example/large.css", { maxBytes: 10 }),
@@ -321,7 +334,7 @@ describe("fetchPublicHttpsText", () => {
       });
       return new Response(body);
     });
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     await expect(
       fetchPublicHttpsText("https://styles.example/stalled.css", {
@@ -332,10 +345,18 @@ describe("fetchPublicHttpsText", () => {
   });
 });
 
+describe("fetchPublicHttpsBytes", () => {
+  it("returns the body's bytes undecoded, byte order mark included", async () => {
+    stubFetch(vi.fn().mockResolvedValue(new Response(Uint8Array.from([0xef, 0xbb, 0xbf, 0x61]))));
+
+    const bytes = await fetchPublicHttpsBytes("https://cdn.example/a.js", { maxBytes: 16 });
+    expect(Array.from(bytes)).toEqual([0xef, 0xbb, 0xbf, 0x61]);
+  });
+});
+
 describe("downloadToTemp atomic publication and bounded retry", () => {
   it("does not race a real wall-clock deadline on a slow attempt", async () => {
-    vi.stubGlobal(
-      "fetch",
+    stubFetch(
       vi.fn().mockImplementation(
         (_url: string, init: RequestInit) =>
           new Promise<Response>((resolve, reject) => {
@@ -360,7 +381,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         }),
       )
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/redirect.mp4", dir, 1_000);
@@ -384,7 +405,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { location: "http://169.254.169.254/latest/meta-data/" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -404,7 +425,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { location: "https://[::ffff:169.254.169.254]/latest/meta-data/" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -421,7 +442,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .fn()
       .mockResolvedValueOnce(new Response(null, { status: 503, statusText: "Service Unavailable" }))
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const onTransientRetry = vi.fn();
 
@@ -448,7 +469,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(new Response(null, { status: 503, statusText: signedUrl }));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     let message = "";
@@ -476,7 +497,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .mockResolvedValueOnce(
         new Response(complete, { headers: { "content-length": String(complete.length) } }),
       );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const onTransientRetry = vi.fn();
 
@@ -503,7 +524,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .mockImplementation(() =>
         Promise.resolve(new Response("short", { headers: { "content-length": "12" } })),
       );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -528,7 +549,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         }),
       )
       .mockResolvedValueOnce(new Response("complete", { headers: { "content-length": "8" } }));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/unsolicited-range.mp4", dir, 1_000);
@@ -545,7 +566,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { "content-range": "bytes nonsense" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -567,7 +588,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { "content-range": "bytes 0-7/8", "content-length": "8" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp(
@@ -593,7 +614,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { "content-range": "bytes 0-7/8" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -614,7 +635,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         }),
       ),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -646,7 +667,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -667,7 +688,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .fn()
       .mockResolvedValueOnce(new Response(corrupt))
       .mockResolvedValueOnce(new Response(complete));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp(
@@ -685,7 +706,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
 
   it("rejects a malformed caller checksum before fetching", async () => {
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -710,7 +731,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       ),
     );
     const onTransientRetry = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -742,7 +763,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp(
@@ -769,7 +790,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/server-sha.mp4", dir, 1_000);
@@ -784,7 +805,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(new Response(bytes, { headers: { "content-md5": contentMd5 } }));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/legacy-md5.mp4", dir, 1_000);
@@ -802,7 +823,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         }),
       ),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -820,7 +841,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         }),
       ),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -839,7 +860,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp(
@@ -859,7 +880,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(new Response("  <!doctype html><html><body>denied</body></html>"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -873,10 +894,69 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     expect(temporaryDownloadEntries(dir)).toEqual([]);
   });
 
+  it.each([
+    ["names a file outside its folder", () => "/var/renders/other/out.mp4"],
+    [
+      "names a list beside it that leaves the folder",
+      (dir: string) => {
+        writeFileSync(
+          join(dir, "download_000000000000.m3u8"),
+          "#EXTM3U\n#EXTINF:1,\n/var/renders/other/out.mp4\n",
+        );
+        return "download_000000000000.m3u8";
+      },
+    ],
+  ])("never publishes a downloaded playlist that %s", async (_name, entry) => {
+    const dir = makeTempDir();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n${entry(dir)}\n`));
+    stubFetch(fetchMock);
+
+    await expect(downloadToTemp("https://cdn.example/clip.m3u8", dir, 1_000)).rejects.toMatchObject(
+      {
+        kind: "invalid_payload",
+        retryable: false,
+      },
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const published = `download_${createHash("md5").update("https://cdn.example/clip.m3u8").digest("hex").slice(0, 12)}.m3u8`;
+    expect(readdirSync(dir)).not.toContain(published);
+    expect(temporaryDownloadEntries(dir)).toEqual([]);
+  });
+
+  it.each([
+    ["names a segment not beside it", "#EXTM3U\n#EXTINF:1,\ngone.ts\n"],
+    ["carries an option line", "ffconcat version 1.0\nfile seg0.ts\noption safe 0\n"],
+    [
+      "hides a line behind a lone carriage return",
+      "ffconcat version 1.0\nfile seg0.ts\rfile /x.mp4\n",
+    ],
+  ])("never publishes a downloaded playlist that %s", async (_name, body) => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, "seg0.ts"), "segment");
+    stubFetch(vi.fn().mockResolvedValue(new Response(body)));
+
+    await expect(downloadToTemp("https://cdn.example/clip.m3u8", dir, 1_000)).rejects.toMatchObject(
+      { kind: "invalid_payload", retryable: false },
+    );
+    expect(readdirSync(dir)).toEqual(["seg0.ts"]);
+  });
+
+  it("publishes a downloaded playlist whose segments sit beside it", async () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, "seg0.ts"), "segment");
+    stubFetch(vi.fn().mockResolvedValue(new Response("#EXTM3U\n#EXTINF:1,\nseg0.ts\n")));
+
+    const path = await downloadToTemp("https://cdn.example/clip.m3u8", dir, 1_000);
+
+    expect(readFileSync(path, "utf8")).toContain("seg0.ts");
+  });
+
   it("rejects a BOM-prefixed remote error document without retrying", async () => {
     const payload = Buffer.from("\uFEFF  <!doctype html><html><body>denied</body></html>");
     const fetchMock = vi.fn().mockResolvedValue(new Response(payload));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -894,7 +974,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     writeFileSync(cachePath, "<!doctype html><html>expired</html>");
     const fontBytes = Buffer.from("wOF2valid-font-payload");
     const fetchMock = vi.fn().mockResolvedValue(new Response(fontBytes));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const path = await downloadToTemp(url, dir, 1_000);
 
@@ -910,7 +990,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { "content-type": "video/mp4" },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -940,7 +1020,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .mockResolvedValueOnce(
         new Response(mediaBytes, { headers: { "content-type": "text/html" } }),
       );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp(
@@ -964,7 +1044,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         headers: { "content-length": String(mediaBytes.length), etag },
       }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const events: unknown[] = [];
     const signedUrl =
@@ -1004,7 +1084,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     "does not reject valid %s inputs via a duplicate format allowlist",
     async (kind, mediaBytes) => {
       const fetchMock = vi.fn().mockResolvedValue(new Response(mediaBytes));
-      vi.stubGlobal("fetch", fetchMock);
+      stubFetch(fetchMock);
       const dir = makeTempDir();
 
       const path = await downloadToTemp(`https://cdn.example/extensionless-${kind}`, dir, 1_000);
@@ -1020,7 +1100,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const fetchMock = vi
       .fn()
       .mockRejectedValue(new TypeError(`fetch failed while requesting ${signedUrl}`));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     let message = "";
@@ -1043,7 +1123,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .mockRejectedValue(
         Object.assign(new Error(`no space left writing ${signedUrl}`), { code: "ENOSPC" }),
       );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     await expect(downloadToTemp(signedUrl, makeTempDir(), 1_000)).rejects.toMatchObject({
       kind: "filesystem",
@@ -1055,7 +1135,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const signedUrl = "https://cdn.example/private/clip.mp4?X-Amz-Signature=super-secret-signature";
     const hostile = Object.assign(new Error("boom"), { code: signedUrl });
     hostile.name = signedUrl;
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(hostile));
+    stubFetch(vi.fn().mockRejectedValue(hostile));
 
     await expect(downloadToTemp(signedUrl, makeTempDir(), 1_000)).rejects.toMatchObject({
       message: "Download failed while writing the local artifact",
@@ -1078,7 +1158,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         new Response(errorBody, { status: 503, statusText: "Service Unavailable" }),
       )
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/streaming-503.mp4", dir, 1_000);
@@ -1093,7 +1173,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(new Response(null, { status: 404, statusText: "Not Found" }));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -1111,7 +1191,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValue(new Response(null, { status: 503, statusText: "Service Unavailable" }));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     await expect(
@@ -1137,7 +1217,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .fn()
       .mockResolvedValueOnce(new Response(resetBody))
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/reset-once.mp4", dir, 1_000);
@@ -1161,7 +1241,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .fn()
       .mockResolvedValueOnce(new Response(disconnectedBody))
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/undici-reset-once.mp4", dir, 1_000);
@@ -1188,7 +1268,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         return new Response(stalledBody);
       })
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const pending = downloadToTemp("https://cdn.example/stalled-body.mp4", dir, 1_000);
@@ -1215,7 +1295,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         return new Response(stalledBody);
       })
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const pending = downloadToTemp("https://cdn.example/unresponsive-body.mp4", dir, 1_000);
@@ -1243,7 +1323,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         return new Response(truncatedBody);
       })
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const pending = downloadToTemp("https://cdn.example/aborted-chunked-body.mp4", dir, 1_000);
@@ -1261,7 +1341,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .fn()
       .mockResolvedValueOnce(new Response(""))
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/empty-once.mp4", dir, 1_000);
@@ -1276,7 +1356,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
       .fn()
       .mockResolvedValueOnce(new Response(null))
       .mockResolvedValueOnce(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const path = await downloadToTemp("https://cdn.example/null-body-once.mp4", dir, 1_000);
@@ -1288,7 +1368,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
 
   it("removes a stale zero-byte final file before downloading", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const stalePath = join(dir, "download_eda0de5dc5a3.mp4");
     writeFileSync(stalePath, "");
@@ -1309,7 +1389,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     writeFileSync(cachePath, "vanishing-cache-entry");
     fsRaceControls.deleteBeforeLstatPath = cachePath;
     const fetchMock = vi.fn().mockResolvedValue(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const path = await downloadToTemp(url, dir, 1_000);
 
@@ -1321,7 +1401,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
 
   it("does not trust a nonempty symlink at the final cache path", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("downloaded"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const target = join(dir, "attacker-controlled.mp4");
     const cachePath = join(dir, "download_eda0de5dc5a3.mp4");
@@ -1338,7 +1418,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
 
   it("does not retry caller cancellation", async () => {
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const controller = new AbortController();
     controller.abort();
@@ -1360,7 +1440,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
           setTimeout(() => resolve(new Response("complete")), 10);
         }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const [first, second] = await Promise.all([
@@ -1380,7 +1460,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const lockPath = join(dir, `${cacheName}.hf-lock`);
     mkdirSync(lockPath);
     const fetchMock = vi.fn().mockResolvedValue(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const pending = downloadToTemp(url, dir, 1_000);
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1403,7 +1483,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     const staleTime = new Date(Date.now() - 6 * 60_000);
     utimesSync(lockPath, staleTime, staleTime);
     const fetchMock = vi.fn().mockResolvedValue(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const path = await downloadToTemp(url, dir, 1_000);
 
@@ -1424,7 +1504,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     utimesSync(lockPath, staleTime, staleTime);
     fsRaceControls.replaceStaleLockAfterObservationPath = lockPath;
     const fetchMock = vi.fn().mockResolvedValue(new Response("complete"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const pending = downloadToTemp(url, dir, 1_000);
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1448,7 +1528,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     writeFileSync(cachePath, "cached");
     fsRaceControls.replaceLockOnReleasePath = lockPath;
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const path = await downloadToTemp(url, dir, 1_000);
 
@@ -1472,7 +1552,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
           setTimeout(() => resolve(new Response(body)), 10);
         }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const [first, second] = await Promise.all([
       downloadToTemp(url, dir, 1_000, firstController.signal),
@@ -1504,7 +1584,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
             setTimeout(() => resolve(new Response(secondBytes)), 5),
           ),
       );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
     const url = "https://cdn.example/versioned.mp4";
 
@@ -1523,6 +1603,33 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // fails without the fix: on a drive without hard links (EISDIR on a Google Drive folder) every download failed.
+  it("publishes on a drive without hard links", async () => {
+    const url = "https://cdn.example/no-hard-links.mp4";
+    const dir = makeTempDir();
+    fsRaceControls.failLinkWith = "EISDIR";
+    stubFetch(vi.fn().mockImplementation(() => Promise.resolve(new Response("complete"))));
+
+    const path = await downloadToTemp(url, dir, 1_000);
+
+    expect(readFileSync(path, "utf8")).toBe("complete");
+    expect(temporaryDownloadEntries(dir)).toEqual([]);
+  });
+
+  it("still never overwrites a race winner on a drive without hard links", async () => {
+    const url = "https://cdn.example/no-hard-links-race.mp4";
+    const dir = makeTempDir();
+    const cacheName = `download_${createHash("md5").update(url).digest("hex").slice(0, 12)}.mp4`;
+    const cachePath = join(dir, cacheName);
+    fsRaceControls.failLinkWith = "EISDIR";
+    fsRaceControls.injectRaceAtLinkPath = cachePath;
+    stubFetch(vi.fn().mockImplementation(() => Promise.resolve(new Response("complete"))));
+
+    await downloadToTemp(url, dir, 1_000).catch(() => undefined);
+
+    expect(readFileSync(cachePath, "utf8")).toBe("concurrent-winner");
+  });
+
   it("locally refetches when a concurrent race winner disappears before validation", async () => {
     const url = "https://cdn.example/vanishing-race-winner.mp4";
     const dir = makeTempDir();
@@ -1532,7 +1639,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     fsRaceControls.deleteBeforeReadPath = cachePath;
     const onTelemetry = vi.fn();
     const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response("complete")));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const path = await downloadToTemp(url, dir, 1_000, undefined, undefined, { onTelemetry });
 
@@ -1557,7 +1664,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
     fsRaceControls.deleteInjectedWinnerBeforeLstatPath = cachePath;
     const onTelemetry = vi.fn();
     const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response("complete")));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
 
     const path = await downloadToTemp(url, dir, 1_000, undefined, undefined, { onTelemetry });
 
@@ -1597,7 +1704,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
             setTimeout(() => resolve(new Response("complete")), 10);
           }),
       );
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const first = downloadToTemp(
@@ -1651,7 +1758,7 @@ describe("downloadToTemp atomic publication and bounded retry", () => {
         });
         return new Response(body);
       });
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const dir = makeTempDir();
 
     const first = downloadToTemp(

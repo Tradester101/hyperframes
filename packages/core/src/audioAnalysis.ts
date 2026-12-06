@@ -4,7 +4,9 @@
  */
 
 import type { AudioAnalysisProvider, AudioCapability } from "./audioAnalysisLadder";
+import { finish, type Steps } from "./audioSteps";
 import { fft } from "./fft";
+import { voicedShare } from "./audioPitch";
 import { rhythm } from "./audioRhythm";
 import { sections, type SectionOptions } from "./audioSections";
 
@@ -115,6 +117,7 @@ export interface KindFeatures {
   syllables: number;
   /** Share of 50 ms frames within 20 dB of the loud end (95th percentile), 0–1: high for beds and speech, low for hits. */
   sustain: number;
+  voiced?: number;
 }
 
 const DB_FLOOR = -120;
@@ -124,14 +127,24 @@ export const signalDuration = (signal: AudioSignal): number =>
 
 /** Per-sample energy. Channels are squared first, so a reversed channel stays audible. */
 export function energyMix(signal: AudioSignal): Float32Array {
+  return finish(energyMixSteps(signal));
+}
+
+const MIX_SAMPLES_PER_STEP = 65536;
+
+export function* energyMixSteps(signal: AudioSignal): Steps<Float32Array> {
   const [first, ...rest] = signal.channels;
   if (!first) return new Float32Array(0);
   if (!rest.length) return first;
   const mixed = new Float32Array(first.length);
-  for (const channel of signal.channels)
-    for (let i = 0; i < mixed.length; i++) mixed[i]! += channel[i]! * channel[i]!;
   const scale = 1 / signal.channels.length;
-  for (let i = 0; i < mixed.length; i++) mixed[i] = Math.sqrt(mixed[i]! * scale);
+  for (let start = 0; start < mixed.length; start += MIX_SAMPLES_PER_STEP) {
+    const end = Math.min(mixed.length, start + MIX_SAMPLES_PER_STEP);
+    for (const channel of signal.channels)
+      for (let i = start; i < end; i++) mixed[i]! += channel[i]! * channel[i]!;
+    for (let i = start; i < end; i++) mixed[i] = Math.sqrt(mixed[i]! * scale);
+    yield;
+  }
   return mixed;
 }
 
@@ -160,7 +173,25 @@ function rmsFrames(
   return frames;
 }
 
-const fftSizeFor = (sampleRate: number) => 2 ** Math.round(Math.log2(sampleRate * 0.023));
+export const windowSizeFor = (sampleRate: number, seconds: number): number =>
+  2 ** Math.round(Math.log2(sampleRate * seconds));
+
+/** Level in dB of one window, or -Infinity for silence. */
+export function windowDb(samples: Float32Array, from: number, count: number): number {
+  let sum = 0;
+  let n = 0;
+  for (let i = from; i < from + count; i++) {
+    const s = samples[i];
+    if (s === undefined) break;
+    sum += s * s;
+    n += 1;
+  }
+  if (n === 0) return Number.NEGATIVE_INFINITY;
+  const rms = Math.sqrt(sum / n);
+  return rms > 0 ? 20 * Math.log10(rms) : Number.NEGATIVE_INFINITY;
+}
+
+const fftSizeFor = (sampleRate: number) => windowSizeFor(sampleRate, 0.023);
 
 /** Magnitude spectra of Hann-windowed frames centred on each hop, limited to `band`. */
 /** The FFT bins inside `band`, as [first, end). */
@@ -296,10 +327,18 @@ function isOnsetPeak(
   return value >= sum / count + 0.05 * top;
 }
 
+function maxInArray(values: readonly number[], initial: number): number {
+  let max = initial;
+  for (let i = 0; i < values.length; i++) {
+    max = Math.max(max, values[i]!);
+  }
+  return max;
+}
+
 export function onsets(signal: AudioSignal, options: OnsetOptions = {}): Onsets {
   const { method = "spectral-flux", band, threshold = 0.1, minGapMs = 30, hopMs = 5 } = options;
   const curve = noveltyCurve(signal, method, hopMs, band);
-  const top = Math.max(0, ...curve);
+  const top = maxInArray(curve, 0);
   if (top <= 0) return { method, events: [] };
   const gap = Math.max(1, Math.round(minGapMs / hopMs));
   const context = Math.max(gap, Math.round(100 / hopMs));
@@ -458,9 +497,12 @@ function truePeak(channel: Float32Array): number {
   return peak;
 }
 
+const playedChannels = ({ channels }: AudioSignal): Float32Array[] =>
+  channels.length === 1 ? [channels[0]!, channels[0]!] : channels;
+
 export function loudness(signal: AudioSignal): Loudness {
   const [shelf, highPass] = kWeighting(signal.sampleRate);
-  const sums = signal.channels.map((channel) =>
+  const sums = playedChannels(signal).map((channel) =>
     squareSums(filtered(filtered(channel, shelf), highPass)),
   );
   const momentary = blockPowers(sums, signal.sampleRate, 0.4, 0.1);
@@ -491,7 +533,9 @@ export function loudness(signal: AudioSignal): Loudness {
     }
   return {
     lufsIntegrated,
-    lufsShortTermMax: shortTerm.length ? Math.round(Math.max(...shortTerm) * 10) / 10 : null,
+    lufsShortTermMax: shortTerm.length
+      ? Math.round(maxInArray(shortTerm, Number.NEGATIVE_INFINITY) * 10) / 10
+      : null,
     samplePeakDb: Math.round(toDb(samplePeak) * 10) / 10,
     truePeakDb: Math.round(toDb(Math.max(0, ...signal.channels.map(truePeak))) * 10) / 10,
     clipping: { count, firstAt },
@@ -538,7 +582,9 @@ function periodicity(curve: number[], hopMs: number): number {
   return best;
 }
 
-/** How much of the envelope's modulation sits at syllable rate (3–8 Hz). */
+const HELD_ENVELOPE_MAX_SPREAD_TO_MEAN = 0.1;
+
+/** How much of the envelope's modulation sits at syllable rate (3–8 Hz); 0 for an envelope that barely moves, like a held tone. */
 function syllableModulation(signal: AudioSignal): number {
   const hopMs = 10;
   const rms = rmsFrames(energyMix(signal), signal.sampleRate, hopMs, 25);
@@ -547,6 +593,8 @@ function syllableModulation(signal: AudioSignal): number {
   const re = Float64Array.from(rms.slice(0, size));
   const mean = re.reduce((a, b) => a + b, 0) / size;
   for (let i = 0; i < size; i++) re[i] = re[i]! - mean;
+  const spread = Math.sqrt(re.reduce((a, v) => a + v * v, 0) / size);
+  if (!(mean > 0) || spread / mean < HELD_ENVELOPE_MAX_SPREAD_TO_MEAN) return 0;
   const im = new Float64Array(size);
   fft(re, im);
   const rate = 1000 / hopMs;
@@ -577,26 +625,34 @@ export function kindFeatures(signal: AudioSignal): KindFeatures {
   };
 }
 
+const VOICED_SPEECH = 0.15;
+const VOICED_STEADY_SPEECH = 0.25;
+
 /**
  * A first guess at what the audio is. Length decides most of it: beds run long, effects short. Long audio is voice
- * when its envelope moves at syllable rate without a beat; short audio is voice when it also holds its level.
+ * when its envelope moves at syllable rate without a beat; short audio also holds its level. Both need a voice pitch.
  */
 export function classify(signal: AudioSignal): KindGuess {
   const features = kindFeatures(signal);
   const { duration, regularity, syllables, sustain } = features;
   const speechLike = syllables >= 0.35 && regularity < 0.35;
+  const voiced = () => (features.voiced ??= round(voicedShare(signal.channels, signal.sampleRate)));
+  const pitched = () => voiced() >= VOICED_SPEECH;
   if (duration >= 8) {
     if (sustain < 0.4) return { value: "sfx", confidence: 0.6, features };
-    if (speechLike)
+    if (speechLike && pitched())
       return { value: "voice", confidence: round(Math.min(0.9, 0.4 + syllables)), features };
+    if (regularity < 0.2 && syllables >= 0.17 && voiced() >= VOICED_STEADY_SPEECH)
+      return { value: "voice", confidence: 0.6, features };
     return { value: "music", confidence: round(Math.min(0.9, 0.5 + regularity)), features };
   }
-  if (duration >= 1.5 && syllables >= 0.17 && regularity < 0.3 && sustain >= 0.7)
+  if (duration >= 1.5 && syllables >= 0.17 && regularity < 0.3 && sustain >= 0.7 && pitched())
     return { value: "voice", confidence: speechLike ? 0.8 : 0.6, features };
   return { value: "sfx", confidence: duration <= 2 ? 0.85 : 0.65, features };
 }
 
 export * from "./audioAnalysisLadder";
+export * from "./audioPitch";
 export * from "./audioRhythm";
 export * from "./audioSections";
 export * from "./audioSnap";

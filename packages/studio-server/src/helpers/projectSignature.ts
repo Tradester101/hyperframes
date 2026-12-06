@@ -1,6 +1,7 @@
 import { readRenderOutputsOrNone, isRenderOutput } from "./renderOutputs.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, type Stats } from "node:fs";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isAtomicTempPath } from "@hyperframes/core/atomic-file";
 import { isProjectIgnoredDir } from "@hyperframes/core/project-folders";
@@ -106,11 +107,23 @@ function signatureEntryStat(
   }
 }
 
-function collectProjectSignatureFiles(
+function signatureFileOf(file: string, stat: Stats): ProjectSignatureFile {
+  return {
+    file,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    textContentEligible: isTextContentEligible(file, stat.size),
+  };
+}
+
+type OnSignatureFile = (entry: ProjectSignatureFile) => void;
+
+function walkProjectDir(
   projectDir: string,
   dir: string,
-  files: ProjectSignatureFile[],
-  outputs = readRenderOutputsOrNone(projectDir),
+  onFile: OnSignatureFile,
+  outputs: readonly string[],
 ): void {
   let entries: string[];
   try {
@@ -124,27 +137,17 @@ function collectProjectSignatureFiles(
     const stat = signatureEntryStat(projectDir, entry, file, outputs);
     if (!stat) continue;
     if (stat.isDirectory()) {
-      collectProjectSignatureFiles(projectDir, file, files, outputs);
+      walkProjectDir(projectDir, file, onFile, outputs);
     } else if (stat.isFile()) {
-      files.push({
-        file,
-        mtimeMs: stat.mtimeMs,
-        ctimeMs: stat.ctimeMs,
-        size: stat.size,
-        textContentEligible: isTextContentEligible(file, stat.size),
-      });
+      onFile(signatureFileOf(file, stat));
     }
   }
 }
 
-function collectProjectSignatureManifestFiles(
-  projectDir: string,
-  files: ProjectSignatureFile[],
-): void {
-  const seen = new Set(files.map((entry) => entry.file));
+function walkManifestFiles(projectDir: string, onFile: OnSignatureFile): void {
   for (const manifestPath of STUDIO_SIGNATURE_MANIFEST_PATHS) {
     const file = resolve(projectDir, manifestPath);
-    if (seen.has(file) || !isPathWithin(projectDir, file)) continue;
+    if (!isPathWithin(projectDir, file)) continue;
     let stat: ReturnType<typeof lstatSync>;
     try {
       stat = lstatSync(file);
@@ -152,52 +155,90 @@ function collectProjectSignatureManifestFiles(
       continue;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) continue;
-    files.push({
-      file,
-      mtimeMs: stat.mtimeMs,
-      ctimeMs: stat.ctimeMs,
-      size: stat.size,
-      textContentEligible: isTextContentEligible(file, stat.size),
-    });
-    seen.add(file);
+    onFile(signatureFileOf(file, stat));
   }
 }
 
-function createProjectFingerprint(projectDir: string, files: ProjectSignatureFile[]): string {
-  const hash = createHash("sha256");
-  for (const entry of files) {
-    hash.update(relative(projectDir, entry.file));
-    hash.update("\0");
-    hash.update(String(entry.size));
-    hash.update("\0");
-    hash.update(String(entry.mtimeMs));
-    hash.update("\0");
-    hash.update(String(entry.ctimeMs));
-    hash.update("\0");
-    hash.update(entry.textContentEligible ? "text" : "binary");
-    hash.update("\0");
+async function signatureEntryStatAsync(
+  projectDir: string,
+  entry: string,
+  file: string,
+  outputs: readonly string[],
+): Promise<Stats | null> {
+  if (isSkippedEntry(entry) || !isPathWithin(projectDir, file)) return null;
+  if (isRenderOutput(projectDir, file, outputs)) return null;
+  try {
+    const stat = await lstat(file);
+    return stat.isSymbolicLink() ? null : stat;
+  } catch {
+    return null;
   }
-  return hash.digest("hex").slice(0, 24);
 }
 
-function collectProjectFiles(normalizedProjectDir: string): ProjectSignatureFile[] {
-  const collected: ProjectSignatureFile[] = [];
-  collectProjectSignatureFiles(normalizedProjectDir, normalizedProjectDir, collected);
-  collectProjectSignatureManifestFiles(normalizedProjectDir, collected);
-  return collected;
+const STAT_BATCH = 64;
+
+async function walkProjectDirAsync(
+  projectDir: string,
+  dir: string,
+  onFile: OnSignatureFile,
+  outputs: readonly string[],
+): Promise<void> {
+  let entries: string[];
+  try {
+    entries = (await readdir(dir)).sort();
+  } catch {
+    return;
+  }
+  for (let at = 0; at < entries.length; at += STAT_BATCH) {
+    const batch = entries.slice(at, at + STAT_BATCH);
+    const paths = batch.map((entry) => resolve(dir, entry));
+    const stats = await Promise.all(
+      batch.map((entry, i) => signatureEntryStatAsync(projectDir, entry, paths[i]!, outputs)),
+    );
+    for (const [i, stat] of stats.entries()) {
+      if (!stat) continue;
+      if (stat.isDirectory()) {
+        await walkProjectDirAsync(projectDir, paths[i]!, onFile, outputs);
+      } else if (stat.isFile()) {
+        onFile(signatureFileOf(paths[i]!, stat));
+      }
+    }
+  }
 }
+
+function walkProject(normalizedProjectDir: string, onFile: OnSignatureFile): void {
+  const outputs = readRenderOutputsOrNone(normalizedProjectDir);
+  walkProjectDir(normalizedProjectDir, normalizedProjectDir, onFile, outputs);
+  walkManifestFiles(normalizedProjectDir, onFile);
+}
+
+async function walkProjectAsync(
+  normalizedProjectDir: string,
+  onFile: OnSignatureFile,
+): Promise<void> {
+  const outputs = readRenderOutputsOrNone(normalizedProjectDir);
+  await walkProjectDirAsync(normalizedProjectDir, normalizedProjectDir, onFile, outputs);
+  walkManifestFiles(normalizedProjectDir, onFile);
+}
+
+export type ListedProjectFile = { path: string; size: number; mtimeMs: number; ctimeMs: number };
 
 /** The files a project is made of (the signature's set: source plus Studio's two manifests), paths with `/`. */
-export function listProjectFiles(
-  projectDir: string,
-): Array<{ path: string; size: number; mtimeMs: number; ctimeMs: number }> {
+export async function listProjectFilesAsync(projectDir: string): Promise<ListedProjectFile[]> {
   const normalizedProjectDir = resolve(projectDir);
-  return collectProjectFiles(normalizedProjectDir).map((entry) => ({
-    path: relative(normalizedProjectDir, entry.file).split(sep).join("/"),
-    size: entry.size,
-    mtimeMs: entry.mtimeMs,
-    ctimeMs: entry.ctimeMs,
-  }));
+  const everyFileStartsWith = normalizedProjectDir.endsWith(sep)
+    ? normalizedProjectDir
+    : normalizedProjectDir + sep;
+  const listed: ListedProjectFile[] = [];
+  await walkProjectAsync(normalizedProjectDir, (entry) =>
+    listed.push({
+      path: entry.file.slice(everyFileStartsWith.length).split(sep).join("/"),
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
+      ctimeMs: entry.ctimeMs,
+    }),
+  );
+  return listed;
 }
 
 /**
@@ -205,8 +246,13 @@ export function listProjectFiles(
  * provides one (the CLI invalidates its cache from the file watcher), falling
  * back to a direct computation.
  */
-export function resolveProjectSignature(adapter: StudioApiAdapter, projectDir: string): string {
-  return adapter.getProjectSignature?.(projectDir) ?? createProjectSignature(projectDir);
+export async function resolveProjectSignature(
+  adapter: StudioApiAdapter,
+  projectDir: string,
+): Promise<string> {
+  return (
+    (await adapter.getProjectSignature?.(projectDir)) ?? createProjectSignatureAsync(projectDir)
+  );
 }
 
 /** The shared route opening: resolve the project (null → caller 404s) with its signature. */
@@ -216,7 +262,71 @@ export async function resolveProjectAndSignature(
 ): Promise<{ project: ResolvedProject; signature: string } | null> {
   const project = await adapter.resolveProject(projectId);
   if (!project) return null;
-  return { project, signature: resolveProjectSignature(adapter, project.dir) };
+  return { project, signature: await resolveProjectSignature(adapter, project.dir) };
+}
+
+class SignatureFold {
+  private readonly fingerprintHash = createHash("sha256");
+  readonly hash = createHash("sha256");
+  readonly texts: ProjectSignatureFile[] = [];
+  private newest = 0;
+
+  constructor(
+    readonly dir: string,
+    private readonly excluding: ReadonlySet<string>,
+    private readonly signedAt: number,
+  ) {}
+
+  readonly add = (entry: ProjectSignatureFile): void => {
+    const path = relative(this.dir, entry.file);
+    if (this.excluding.size && this.excluding.has(path.split(sep).join("/"))) return;
+    for (const part of [path, entry.size, entry.mtimeMs, entry.ctimeMs]) {
+      this.fingerprintHash.update(String(part));
+      this.fingerprintHash.update("\0");
+    }
+    this.fingerprintHash.update(entry.textContentEligible ? "text\0" : "binary\0");
+    this.newest = Math.max(this.newest, entry.mtimeMs, entry.ctimeMs);
+    if (entry.textContentEligible) this.texts.push(entry);
+    else hashSignatureEntry(this.hash, this.dir, entry, null);
+  };
+
+  private get cacheKey(): string {
+    return this.excluding.size
+      ? `${this.dir}\0${createHash("sha256")
+          .update([...this.excluding].sort().join("\0"))
+          .digest("hex")}`
+      : this.dir;
+  }
+
+  private fingerprint?: string;
+
+  cached(): string | undefined {
+    this.fingerprint = this.fingerprintHash.digest("hex").slice(0, 24);
+    const cached = projectSignatureCache.get(this.cacheKey);
+    return cached?.fingerprint === this.fingerprint ? cached.signature : undefined;
+  }
+
+  finish(): string {
+    const signature = this.hash.digest("hex").slice(0, 24);
+    if (this.newest < this.signedAt - COARSEST_FILE_TIME_TICK_MS && this.fingerprint) {
+      projectSignatureCache.set(this.cacheKey, { fingerprint: this.fingerprint, signature });
+    }
+    return signature;
+  }
+}
+
+function hashSignatureEntry(
+  hash: ReturnType<typeof createHash>,
+  dir: string,
+  entry: ProjectSignatureFile,
+  content: Buffer | null,
+): void {
+  hash.update(relative(dir, entry.file));
+  hash.update("\0");
+  hash.update(String(entry.size));
+  hash.update("\0");
+  hash.update(content ?? String(entry.mtimeMs));
+  hash.update("\0");
 }
 
 /**
@@ -227,45 +337,40 @@ export function createProjectSignature(
   projectDir: string,
   excluding: ReadonlySet<string> = new Set(),
 ): string {
-  const normalizedProjectDir = resolve(projectDir);
-  const signedAt = Date.now();
-  const collected = collectProjectFiles(normalizedProjectDir);
-  const files = collected.filter(
-    (entry) => !excluding.has(relative(normalizedProjectDir, entry.file).split(sep).join("/")),
-  );
-  files.sort((a, b) => a.file.localeCompare(b.file));
-
-  const fingerprint = createProjectFingerprint(normalizedProjectDir, files);
-  const cacheKey = excluding.size
-    ? `${normalizedProjectDir}\0${createHash("sha256")
-        .update([...excluding].sort().join("\0"))
-        .digest("hex")}`
-    : normalizedProjectDir;
-  const cached = projectSignatureCache.get(cacheKey);
-  if (cached?.fingerprint === fingerprint) return cached.signature;
-
-  const hash = createHash("sha256");
-  for (const entry of files) {
-    const relativePath = relative(normalizedProjectDir, entry.file);
-    hash.update(relativePath);
-    hash.update("\0");
-    hash.update(String(entry.size));
-    hash.update("\0");
-    if (entry.textContentEligible) {
-      try {
-        hash.update(readFileSync(entry.file));
-      } catch {
-        hash.update(String(entry.mtimeMs));
-      }
-    } else {
-      hash.update(String(entry.mtimeMs));
+  const fold = new SignatureFold(resolve(projectDir), excluding, Date.now());
+  walkProject(fold.dir, fold.add);
+  const cached = fold.cached();
+  if (cached !== undefined) return cached;
+  for (const entry of fold.texts) {
+    let content: Buffer | null = null;
+    try {
+      content = readFileSync(entry.file);
+    } catch {
+      content = null;
     }
-    hash.update("\0");
+    hashSignatureEntry(fold.hash, fold.dir, entry, content);
   }
-  const signature = hash.digest("hex").slice(0, 24);
-  const settledATickBeforeSigning = files.every(
-    (entry) => Math.max(entry.mtimeMs, entry.ctimeMs) < signedAt - COARSEST_FILE_TIME_TICK_MS,
-  );
-  if (settledATickBeforeSigning) projectSignatureCache.set(cacheKey, { fingerprint, signature });
-  return signature;
+  return fold.finish();
+}
+
+const SIGNATURE_READ_BATCH = 32;
+
+/** `createProjectSignature` without blocking the event loop: the same signature, with the walk and reads awaited. */
+export async function createProjectSignatureAsync(
+  projectDir: string,
+  excluding: ReadonlySet<string> = new Set(),
+): Promise<string> {
+  const fold = new SignatureFold(resolve(projectDir), excluding, Date.now());
+  await walkProjectAsync(fold.dir, fold.add);
+  const cached = fold.cached();
+  if (cached !== undefined) return cached;
+  for (let at = 0; at < fold.texts.length; at += SIGNATURE_READ_BATCH) {
+    const batch = fold.texts.slice(at, at + SIGNATURE_READ_BATCH);
+    const contents = await Promise.all(
+      batch.map((entry) => readFile(entry.file).catch(() => null)),
+    );
+    for (const [i, entry] of batch.entries())
+      hashSignatureEntry(fold.hash, fold.dir, entry, contents[i]!);
+  }
+  return fold.finish();
 }

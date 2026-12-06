@@ -1,12 +1,16 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AFTER_FONTS_CLAIM,
   AFTER_FONTS_SCRIPT_TYPE,
   deferScriptsUntilFonts,
 } from "../compiler/scriptRuns";
-import { FONT_WAIT_TIMEOUT_MS, PREVIEW_SCRIPT_SLICE_MS } from "./afterFonts";
+import {
+  FONT_WAIT_TIMEOUT_MS,
+  LAYOUT_WAIT_TIMEOUT_MS,
+  PREVIEW_SCRIPT_SLICE_MS,
+} from "./afterFonts";
 
-type Face = { family: string; status: FontFaceLoadStatus };
+type Face = { family: string; status: FontFaceLoadStatus; load?: () => Promise<unknown> };
 
 // jsdom runs scripts in its own global, so they report through the shared document.
 const logs = (entry: string) =>
@@ -59,6 +63,9 @@ function compilePage(scripts = `<script>${logs("a")}</script><script>${logs("b")
 }
 
 describe("runtime entry: composition scripts after web fonts", () => {
+  // The runtime's module graph transforms once, cold; outside a test's budget, a loaded runner keeps under it.
+  beforeAll(() => import("./init"), 30_000);
+
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -87,6 +94,30 @@ describe("runtime entry: composition scripts after web fonts", () => {
     await vi.waitFor(() => expect(window.__player).toBeDefined());
     expect(log()).toBe("a in-place b ready ");
     expect(document.querySelectorAll(`script[type="${AFTER_FONTS_SCRIPT_TYPE}"]`)).toHaveLength(0);
+  });
+
+  it("deferred scripts read bound variable text, not the authored text", async () => {
+    serveFonts(Promise.resolve(), []);
+    const win = window as { __hfVariables?: unknown };
+    document.documentElement.setAttribute(
+      "data-composition-variables",
+      '[{"id":"title","type":"string","label":"Title","default":"Hello"}]',
+    );
+    win.__hfVariables = { title: "World" };
+    document.body.innerHTML =
+      `<output id="log"></output>` +
+      `<div data-composition-id="main" data-root="true" data-start="0" data-width="1920" data-height="1080">` +
+      `<h1 id="t" data-var-text="title">Hello</h1></div>` +
+      `<script type="${AFTER_FONTS_SCRIPT_TYPE}">` +
+      `document.getElementById("log").textContent += document.getElementById("t").textContent;</script>`;
+    try {
+      await parseThenLoad();
+      await vi.waitFor(() => expect(window.__player).toBeDefined());
+      expect(log()).toBe("World");
+    } finally {
+      document.documentElement.removeAttribute("data-composition-variables");
+      delete win.__hfVariables;
+    }
   });
 
   it.each([
@@ -162,6 +193,82 @@ describe("runtime entry: composition scripts after web fonts", () => {
     },
   );
 
+  it("starts loading a declared face no laid-out text uses, so scripts run once it is in", async () => {
+    let fontsLoaded = () => {};
+    let faceLoaded = () => {};
+    const scriptOnly: Face = {
+      family: "Caveat",
+      status: "unloaded",
+      load: vi.fn(() => {
+        scriptOnly.status = "loading";
+        return new Promise<void>((resolve) => (faceLoaded = resolve));
+      }),
+    };
+    const inUse: Face = { family: "Inter", status: "loaded", load: vi.fn() };
+    serveFonts(new Promise<void>((resolve) => (fontsLoaded = resolve)), [scriptOnly, inUse]);
+    mountDeferredScripts();
+
+    await parseThenLoad();
+    await Promise.resolve();
+    expect(scriptOnly.load).toHaveBeenCalledTimes(1);
+    expect(inUse.load).not.toHaveBeenCalled();
+    expect(log()).toBe("");
+
+    faceLoaded();
+    scriptOnly.status = "loaded";
+    fontsLoaded();
+    await vi.waitFor(() => expect(window.__player).toBeDefined());
+    expect(log()).toBe("a in-place b ready ");
+  });
+
+  it("runs the scripts at the timeout when a declared face fails to load or never settles", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const posted = vi.spyOn(window.parent, "postMessage").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const missing: Face = {
+      family: "Missing Face",
+      status: "unloaded",
+      load: vi.fn(() => {
+        missing.status = "error";
+        return Promise.reject(new Error("404"));
+      }),
+    };
+    const silent: Face = {
+      family: "Silent Face",
+      status: "unloaded",
+      load: vi.fn(() => {
+        silent.status = "loading";
+        return new Promise(() => {});
+      }),
+    };
+    serveFonts(new Promise(() => {}), [
+      missing,
+      silent,
+      { family: "Hanken Grotesk", status: "loading" },
+    ]);
+    mountDeferredScripts();
+
+    await parseThenLoad();
+    await vi.advanceTimersByTimeAsync(FONT_WAIT_TIMEOUT_MS - 1);
+    expect(missing.load).toHaveBeenCalledTimes(1);
+    expect(silent.load).toHaveBeenCalledTimes(1);
+    expect(log()).toBe("");
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(log()).toMatch(/^a .*b /);
+    expect(posted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "diagnostic",
+        code: "runtime_font_wait_timeout",
+        details: {
+          loadingFamilies: ["Silent Face", "Hanken Grotesk"],
+          timeoutMs: FONT_WAIT_TIMEOUT_MS,
+        },
+      }),
+      "*",
+    );
+  });
+
   it("runs the scripts at the font timeout and reports the families still loading", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const posted = vi.spyOn(window.parent, "postMessage").mockImplementation(() => {});
@@ -219,6 +326,76 @@ describe("runtime entry: composition scripts after web fonts", () => {
 
     document.dispatchEvent(new Event("DOMContentLoaded"));
     expect(log()).toBe(expected);
+  });
+
+  describe("and the document's layout", () => {
+    let observers: Array<() => void>;
+    let watched: Element[];
+    let rects: number;
+    beforeEach(() => {
+      observers = [];
+      watched = [];
+      rects = 0;
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(fire: () => void) {
+            observers.push(fire);
+          }
+          observe(target: Element) {
+            watched.push(target);
+          }
+          disconnect() {}
+        },
+      );
+      vi.spyOn(document.documentElement, "getClientRects").mockImplementation(
+        () => ({ length: rects }) as DOMRectList,
+      );
+      serveFonts(Promise.resolve(), []);
+      mountDeferredScripts();
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("adds no wait when the document already has layout", async () => {
+      rects = 1;
+      await parseThenLoad();
+      await vi.waitFor(() => expect(window.__player).toBeDefined());
+      expect(log()).toBe("a in-place b ready ");
+      expect(watched).not.toContain(document.documentElement);
+    });
+
+    it("holds the scripts until the document has layout, then runs them", async () => {
+      await parseThenLoad();
+      await vi.waitFor(() => expect(watched).toEqual([document.documentElement]));
+      observers[0]!();
+      expect(log()).toBe("");
+
+      rects = 1;
+      observers[0]!();
+      await vi.waitFor(() => expect(window.__player).toBeDefined());
+      expect(log()).toBe("a in-place b ready ");
+    });
+
+    it("runs the scripts without layout at the bound, and reports it", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const posted = vi.spyOn(window.parent, "postMessage").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      await parseThenLoad();
+      await vi.advanceTimersByTimeAsync(LAYOUT_WAIT_TIMEOUT_MS - 1);
+      expect(log()).toBe("");
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(log()).toMatch(/^a .*b /);
+      expect(posted).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "diagnostic",
+          code: "runtime_layout_wait_timeout",
+          details: { timeoutMs: LAYOUT_WAIT_TIMEOUT_MS },
+        }),
+        "*",
+      );
+    });
   });
 
   it("runs deferred scripts once and in order through the page's fallback when the runtime predates the gate", () => {

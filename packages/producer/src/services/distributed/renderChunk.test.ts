@@ -18,7 +18,8 @@
  * available on the host — CI runs the real check inside `Dockerfile.test`.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
+import { effectiveChunkFrames } from "./chunkWeights.js";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -38,7 +39,12 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CaptureOptions, extractVideoFramesRange } from "@hyperframes/engine";
+import {
+  type CaptureOptions,
+  extractVideoFramesRange,
+  resolveConfig,
+  VideoSourceExtractionError,
+} from "@hyperframes/engine";
 import { HOST_CHROME_FAILURE_PATTERNS } from "./__test_utils__/hostChromeFailures.js";
 import { defaultLogger } from "../../logger.js";
 import { RenderQualityError } from "../renderOrchestrator.js";
@@ -50,12 +56,16 @@ import {
   CHUNK_INDEX_OUT_OF_RANGE,
   distributedCaptureSessionDependencies,
   extractDeferredVideoFramesForChunk,
+  interleavesCapture,
   MISSING_PLAN_ARTIFACT,
   MISSING_RUNTIME_ENV_SNAPSHOT,
   PLAN_HASH_MISMATCH,
   renderChunk,
   RenderChunkValidationError,
+  chunkCaptureSizingLog,
+  resolveChunkCaptureWorkers,
   resolveLockedVp9CpuUsed,
+  chunkEngineConfig,
   resolvePresetForLockedEncoder,
 } from "./renderChunk.js";
 
@@ -261,6 +271,7 @@ describe("renderChunk()", () => {
         "sessionBootMs",
         "captureStageMs",
         "encodeStageMs",
+        "videoExtractMs",
         "workers",
       ]) {
         expect(typeof perf[key]).toBe("number");
@@ -530,6 +541,149 @@ describe("renderChunk() — requiresWebGpu wiring", () => {
   );
 });
 
+describe("renderChunk() — a setup the composition rejects", () => {
+  const lockedConfig = (dir: string) =>
+    JSON.parse(readFileSync(join(dir, "meta", "encoder.json"), "utf-8")) as {
+      setupChecked?: true;
+    };
+
+  // Runs chunk 0 with a session whose setup rejects with the code, and returns the code renderChunk throws.
+  async function rejectedChunkCode(dir: string, out: string, passingFirst = 0): Promise<unknown> {
+    const seam = distributedCaptureSessionDependencies;
+    const original = { ...seam };
+    let opened = 0;
+    // A page whose BeginFrame call fails does not pass the liveness probe, so the chunk opens a second session.
+    const client = { send: async () => Promise.reject(new Error("no BeginFrame")), on() {} };
+    const page = { createCDPSession: async () => client };
+    seam.createCaptureSession = (async () => ({ launchCaptureMode: "beginframe", page })) as never;
+    seam.assertSwiftShader = async () => {};
+    seam.closeCaptureSession = async () => {};
+    seam.initializeSession = async () => {
+      if (opened++ < passingFirst) return;
+      throw Object.assign(new Error("setup rejected"), { code: "COMPOSITION_SETUP_REJECTED" });
+    };
+    try {
+      await renderChunk(dir, 0, join(runRoot, out));
+      throw new Error("expected the chunk to fail");
+    } catch (error) {
+      expect((error as Error).message).toContain("setup rejected");
+      return (error as { code?: unknown }).code;
+    } finally {
+      Object.assign(seam, original);
+    }
+  }
+
+  it("keeps the code only when the chunk is the first setup: not after a plan that opened the composition, nor after its own earlier session", async () => {
+    if (!hasChrome) {
+      console.warn(
+        "[renderChunk.test] skipping rejected-setup test — no usable chrome-headless-shell",
+      );
+      return;
+    }
+    expect(lockedConfig(planDir).setupChecked).toBeUndefined();
+    expect(await rejectedChunkCode(planDir, "chunk-first-setup")).toBe(
+      "COMPOSITION_SETUP_REJECTED",
+    );
+    // The chunk's first session passes setup; the one it opens after that rejects.
+    expect(await rejectedChunkCode(planDir, "chunk-second-session", 1)).toBeUndefined();
+
+    // No declared duration, so the plan has to open the composition to measure it.
+    const probedDir = join(runRoot, "project-probed");
+    mkdirSync(probedDir, { recursive: true });
+    writeFileSync(
+      join(probedDir, "index.html"),
+      FIXTURE_HTML.replace(
+        ' data-no-timeline data-width="160" data-height="120" data-duration="0.16667"',
+        ' data-width="160" data-height="120"',
+      ).replace(
+        "</body>",
+        "<script>window.__timelines = { root: { duration: () => 0.16667, time: () => 0, seek() {}, pause() {} } };</script>\n</body>",
+      ),
+      "utf-8",
+    );
+    const probedPlanDir = join(runRoot, "plan-probed");
+    mkdirSync(probedPlanDir, { recursive: true });
+    await plan(
+      probedDir,
+      { fps: 30, width: 160, height: 120, format: "png-sequence" },
+      probedPlanDir,
+    );
+
+    // A declared duration but a graded element: the plan opens no probe, and opens the composition to time a frame.
+    const gradedDir = join(runRoot, "project-graded");
+    mkdirSync(gradedDir, { recursive: true });
+    const graded = FIXTURE_HTML.replace("<p ", '<p data-color-grading="{}" ');
+    writeFileSync(join(gradedDir, "index.html"), graded, "utf-8");
+    const gradedPlanDir = join(runRoot, "plan-graded");
+    mkdirSync(gradedPlanDir, { recursive: true });
+    await plan(
+      gradedDir,
+      { fps: 30, width: 160, height: 120, format: "png-sequence", workerTimeoutSeconds: 900 },
+      gradedPlanDir,
+    );
+    expect(lockedConfig(gradedPlanDir).setupChecked).toBe(true);
+
+    expect(lockedConfig(probedPlanDir).setupChecked).toBe(true);
+    expect(await rejectedChunkCode(probedPlanDir, "chunk-after-probe")).toBeUndefined();
+  }, 60_000);
+
+  it("a plan whose frame-timing session rejects setup keeps the code only when its probe opened no session before it", async () => {
+    if (!hasChrome) {
+      console.warn(
+        "[renderChunk.test] skipping rejected-setup plan test — no usable chrome-headless-shell",
+      );
+      return;
+    }
+    const graded = FIXTURE_HTML.replace("<p ", '<p data-color-grading="{}" ');
+    const probed = graded
+      .replace(
+        ' data-no-timeline data-width="160" data-height="120" data-duration="0.16667"',
+        ' data-width="160" data-height="120"',
+      )
+      .replace(
+        "</body>",
+        "<script>window.__timelines = { root: { duration: () => 0.16667, time: () => 0, seek() {}, pause() {} } };</script>\n</body>",
+      );
+    expect(probed).not.toContain("data-duration");
+    const realFrameTiming = (await import("./planFrameCost.js")).measurePlanSecondsPerFrame;
+
+    // Plans the composition with a frame-timing session whose setup rejects, and returns the code plan() throws.
+    async function rejectedPlanCode(name: string, html: string): Promise<unknown> {
+      const projectDir = join(runRoot, `project-${name}`);
+      const outDir = join(runRoot, `plan-${name}`);
+      mkdirSync(projectDir, { recursive: true });
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(join(projectDir, "index.html"), html, "utf-8");
+      let timed = 0;
+      mock.module("./planFrameCost.js", () => ({
+        measurePlanSecondsPerFrame: async () => {
+          timed++;
+          throw Object.assign(new Error("setup rejected"), { code: "COMPOSITION_SETUP_REJECTED" });
+        },
+      }));
+      try {
+        await plan(
+          projectDir,
+          { fps: 30, width: 160, height: 120, format: "png-sequence", workerTimeoutSeconds: 900 },
+          outDir,
+        );
+        throw new Error("expected the plan to fail");
+      } catch (error) {
+        expect((error as Error).message).toBe("setup rejected");
+        expect(timed).toBe(1);
+        return (error as { code?: unknown }).code;
+      } finally {
+        mock.module("./planFrameCost.js", () => ({ measurePlanSecondsPerFrame: realFrameTiming }));
+      }
+    }
+
+    // A declared duration: the plan opens no probe, so the frame-timing session is the first to set the page up.
+    expect(await rejectedPlanCode("timing-first", graded)).toBe("COMPOSITION_SETUP_REJECTED");
+    // No declared duration: the probe's session passed setup before the frame-timing session rejected it.
+    expect(await rejectedPlanCode("timing-after-probe", probed)).toBeUndefined();
+  }, 60_000);
+});
+
 describe("renderChunk() — script failure", () => {
   it("fails the chunk, as a local render fails, when the timeline script never loads", async () => {
     if (!hasChrome) {
@@ -677,6 +831,177 @@ describe("renderChunk() — a video the chunk does not show", () => {
     } finally {
       server.close();
     }
+  }, 120_000);
+});
+
+describe("renderChunk() — a video shown smaller than its source", () => {
+  it("measures the box each video is drawn in before extracting its frames", async () => {
+    if (!hasChrome) {
+      console.warn(
+        "[renderChunk.test] skipping shown-size test — chrome-headless-shell not available",
+      );
+      return;
+    }
+    const projectDir = join(runRoot, "project-shown-size");
+    mkdirSync(projectDir, { recursive: true });
+    const synth = spawnSync("ffmpeg", [
+      ...["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=2"],
+      ...["-c:v", "libx264", "-pix_fmt", "yuv420p", join(projectDir, "clip.mp4")],
+    ]);
+    if (synth.status !== 0) throw new Error(synth.stderr.toString());
+    writeFileSync(
+      join(projectDir, "index.html"),
+      // Clips over a second long, so the planner defers them to the chunks.
+      FIXTURE_HTML.replace('data-duration="0.16667"', 'data-duration="1.2"').replace(
+        "</div>",
+        '<video id="pip" src="clip.mp4" muted data-start="0" data-duration="1.2" style="position:absolute;right:0;bottom:0;width:32px;height:18px"></video>' +
+          '<video id="full" src="clip.mp4" muted data-start="0" data-duration="1.2" style="position:absolute;left:0;top:0;width:128px;height:72px"></video></div>',
+      ),
+      "utf-8",
+    );
+    const planDir = join(runRoot, "plan-shown-size");
+    await planV2(
+      projectDir,
+      { fps: 30, width: 160, height: 120, format: "png-sequence", chunkSize: 36 },
+      planDir,
+    );
+    const chunkDir = join(runRoot, "chunk0-shown-size");
+    materializePlanV2Target(planDir, { role: "chunk", chunkIndex: 0 }, chunkDir);
+    let result;
+    try {
+      result = await renderChunk(chunkDir, 0, join(runRoot, "chunk0-shown-size-out"));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!HOST_CHROME_FAILURE_PATTERNS.test(message)) throw err;
+      console.warn(
+        "[renderChunk.test] skipping shown-size test — host Chrome stack can't render:",
+        message.slice(0, 240),
+      );
+      return;
+    }
+    expect(JSON.parse(readFileSync(result.perfPath, "utf-8")).videoShownBoxes).toEqual({
+      pip: { width: 32, height: 18 },
+      full: { width: 128, height: 72 },
+    });
+  }, 120_000);
+});
+
+describe("renderChunk() — a video whose frames cannot be extracted", () => {
+  it("fails with the extraction's own error while the capture browsers start", async () => {
+    if (!hasChrome) {
+      console.warn(
+        "[renderChunk.test] skipping extraction-failure test — chrome-headless-shell not available",
+      );
+      return;
+    }
+    const projectDir = join(runRoot, "project-extract-fail");
+    mkdirSync(projectDir, { recursive: true });
+    const synth = spawnSync("ffmpeg", [
+      ...["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=2"],
+      ...["-c:v", "libx264", "-pix_fmt", "yuv420p", join(projectDir, "clip.mp4")],
+    ]);
+    if (synth.status !== 0) throw new Error(synth.stderr.toString());
+    writeFileSync(
+      join(projectDir, "index.html"),
+      // A clip over a second long, so the planner defers it to the chunks.
+      FIXTURE_HTML.replace('data-duration="0.16667"', 'data-duration="1.2"').replace(
+        "</div>",
+        '<video id="clip" src="clip.mp4" muted data-start="0" data-duration="1.2" style="width:128px;height:72px"></video></div>',
+      ),
+      "utf-8",
+    );
+    const planDir = join(runRoot, "plan-extract-fail");
+    await planV2(
+      projectDir,
+      { fps: 30, width: 160, height: 120, format: "png-sequence", chunkSize: 36 },
+      planDir,
+    );
+    const chunkDir = join(runRoot, "chunk0-extract-fail");
+    // The clip is read by URL, as cloud chunks read it, from a port nothing listens on.
+    materializePlanV2Target(planDir, { role: "chunk", chunkIndex: 0 }, chunkDir, {
+      remoteSources: { "compiled/clip.mp4": "http://127.0.0.1:1/clip.mp4" },
+    });
+
+    let caught: unknown;
+    try {
+      await renderChunk(chunkDir, 0, join(runRoot, "chunk0-extract-fail-out"));
+    } catch (error) {
+      caught = error;
+    }
+    const message = caught instanceof Error ? caught.message : String(caught);
+    if (HOST_CHROME_FAILURE_PATTERNS.test(message)) {
+      console.warn(
+        "[renderChunk.test] skipping extraction-failure test — host Chrome stack can't render:",
+        message.slice(0, 240),
+      );
+      return;
+    }
+    // The extraction's own error, not the capture stage that waited on it.
+    expect(caught).toBeInstanceOf(VideoSourceExtractionError);
+  }, 120_000);
+});
+
+describe("renderChunk() — an alpha format at a larger output resolution", () => {
+  it("supersamples a transparent composition and keeps its alpha", async () => {
+    if (!hasChrome) {
+      console.warn(
+        "[renderChunk.test] skipping alpha supersample test — chrome-headless-shell not available",
+      );
+      return;
+    }
+    const projectDir = join(runRoot, "project-alpha-supersample");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "index.html"),
+      `<!doctype html><html><body style="margin:0;background:transparent">
+  <div data-composition-id="root" data-no-timeline data-width="320" data-height="180" data-duration="0.1">
+    <div style="position:absolute;left:80px;top:45px;width:160px;height:90px;background:#3a7"></div>
+  </div></body></html>`,
+      "utf-8",
+    );
+    const planDir = join(runRoot, "plan-alpha-supersample");
+    await planV2(
+      projectDir,
+      {
+        fps: 30,
+        width: 320,
+        height: 180,
+        format: "mov",
+        chunkSize: 30,
+        outputResolution: "landscape",
+      },
+      planDir,
+    );
+    const chunkDir = join(runRoot, "chunk0-alpha-supersample");
+    materializePlanV2Target(planDir, { role: "chunk", chunkIndex: 0 }, chunkDir);
+    const out = join(runRoot, "chunk0-alpha-supersample.mov");
+    try {
+      await renderChunk(chunkDir, 0, out);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!HOST_CHROME_FAILURE_PATTERNS.test(message)) throw err;
+      console.warn(
+        "[renderChunk.test] skipping alpha supersample test — host Chrome stack can't render:",
+        message.slice(0, 240),
+      );
+      return;
+    }
+    const probe = spawnSync("ffprobe", [
+      ...["-v", "error", "-select_streams", "v:0"],
+      ...["-show_entries", "stream=width,height,pix_fmt", "-of", "csv=p=0", "--", out],
+    ]);
+    expect(probe.stdout.toString().trim()).toMatch(/^1920,1080,yuva/);
+    const frame = spawnSync(
+      "ffmpeg",
+      [
+        ...["-v", "error", "-i", out, "-frames:v", "1"],
+        ...["-vf", "format=rgba", "-f", "rawvideo", "-"],
+      ],
+      { maxBuffer: 1920 * 1080 * 4 },
+    ).stdout;
+    const alphaAt = (x: number, y: number) => frame[(y * 1920 + x) * 4 + 3];
+    expect(alphaAt(10, 10)).toBe(0);
+    expect(alphaAt(960, 540)).toBe(255);
   }, 120_000);
 });
 
@@ -927,6 +1252,95 @@ describe("resolvePresetForLockedEncoder", () => {
   });
 });
 
+describe("interleavesCapture", () => {
+  it("is off for a caller that does not ask, so CPU-billed callers get contiguous ranges", () => {
+    expect(interleavesCapture(true, undefined)).toBe(false);
+    expect(interleavesCapture(true, { maxCaptureWorkers: 4 })).toBe(false);
+  });
+
+  it("is on only when the caller asks and the encoder overlaps", () => {
+    expect(interleavesCapture(true, { interleaveCapture: true })).toBe(true);
+    expect(interleavesCapture(false, { interleaveCapture: true })).toBe(false);
+  });
+});
+
+describe("chunkCaptureSizingLog", () => {
+  const machineSizing = {
+    workers: 3,
+    boundBy: "memory" as const,
+    cpuBasedWorkers: 6,
+    memoryBasedWorkers: 3,
+    frameBasedWorkers: 8,
+  };
+
+  it("names the worker count, what bound it, and the wall time per frame", () => {
+    expect(
+      chunkCaptureSizingLog({
+        chunkIndex: 2,
+        framesEncoded: 240,
+        workers: 5,
+        machineSizing,
+        maxCaptureWorkers: 5,
+        captureMode: "beginframe",
+        captureStageMs: 18_750,
+      }),
+    ).toEqual({
+      chunkIndex: 2,
+      frames: 240,
+      workers: 5,
+      machineSizedWorkers: 3,
+      boundBy: "memory",
+      cpuBasedWorkers: 6,
+      memoryBasedWorkers: 3,
+      frameBasedWorkers: 8,
+      maxCaptureWorkers: 5,
+      captureMode: "beginframe",
+      captureStageMs: 18_750,
+      captureMsPerFrame: 78.1,
+    });
+  });
+
+  it("reports no per-frame time for a chunk that encoded no frame", () => {
+    const line = chunkCaptureSizingLog({
+      chunkIndex: 0,
+      framesEncoded: 0,
+      workers: 1,
+      machineSizing,
+      maxCaptureWorkers: undefined,
+      captureMode: "screenshot",
+      captureStageMs: 12,
+    });
+    expect(line.captureMsPerFrame).toBeNull();
+    expect(line.maxCaptureWorkers).toBeNull();
+  });
+});
+
+describe("resolveChunkCaptureWorkers", () => {
+  it("keeps the machine-wide sizing when the runtime sets no budget", () => {
+    expect(resolveChunkCaptureWorkers(121, 3, undefined)).toBe(3);
+  });
+
+  it("raises a chunk to the runtime's budget", () => {
+    expect(resolveChunkCaptureWorkers(121, 3, 5)).toBe(5);
+  });
+
+  it("gives each browser at least 20 frames", () => {
+    expect(resolveChunkCaptureWorkers(121, 3, 8)).toBe(6);
+    expect(resolveChunkCaptureWorkers(99, 3, 5)).toBe(4);
+  });
+
+  it("never lowers the machine-wide sizing", () => {
+    expect(resolveChunkCaptureWorkers(121, 3, 1)).toBe(3);
+    expect(resolveChunkCaptureWorkers(30, 2, 5)).toBe(2);
+  });
+
+  it("gives a 28-frame chunk of 3.6x frames three browsers; a light 75-frame chunk is unchanged", () => {
+    expect(resolveChunkCaptureWorkers(28, 1, 3)).toBe(1);
+    expect(resolveChunkCaptureWorkers(effectiveChunkFrames(28, 3.6), 1, 3)).toBe(3);
+    expect(resolveChunkCaptureWorkers(effectiveChunkFrames(75, undefined), 3, 3)).toBe(3);
+  });
+});
+
 describe("resolveLockedVp9CpuUsed", () => {
   it("uses the locked value for new VP9 planDirs", () => {
     expect(resolveLockedVp9CpuUsed({ encoder: "libvpx-vp9-software", vp9CpuUsed: 4 })).toBe(4);
@@ -1028,6 +1442,30 @@ describe("extractDeferredVideoFramesForChunk", () => {
     for (const [index, path] of chunk!.framePaths) {
       expect(readFileSync(path).equals(readFileSync(full.framePaths.get(index)!))).toBe(true);
     }
+  });
+
+  it("extracts a video's frames at the size it is shown in when given its box", async () => {
+    const [chunk] = await extractDeferredVideoFramesForChunk({
+      planDir,
+      planVideos: planVideos(false),
+      frames: frameSpan(30, 32),
+      fps: { num: 30, den: 1 },
+      outputRoot: join(root, "chunk-shown"),
+      cfg: {},
+      shownBoxes: new Map([["clip", { width: 16, height: 9 }]]),
+    });
+    const [frame] = chunk!.framePaths.values();
+    const size = spawnSync("ffprobe", [
+      "-v",
+      "error",
+      "-show_entries",
+      "stream=width,height",
+      "-of",
+      "csv=p=0",
+      "--",
+      frame!,
+    ]);
+    expect(size.stdout.toString().trim()).toBe("16,10");
   });
 
   // Lossless keeps the file large next to what one seek reads.
@@ -1189,5 +1627,25 @@ describe("extractDeferredVideoFramesForChunk", () => {
     }
     expect(caught).toBeInstanceOf(RenderChunkValidationError);
     expect((caught as RenderChunkValidationError).code).toBe(MISSING_PLAN_ARTIFACT);
+  });
+});
+
+describe("chunkEngineConfig", () => {
+  it("keeps the two settings a plan from before the capture plan locked", () => {
+    const encoder = { forceScreenshot: false, captureOverrides: { seekOffsetFraction: 0.2 } };
+    expect(chunkEngineConfig(encoder, resolveConfig()).captureOverrides).toEqual({
+      seekOffsetFraction: 0.2,
+    });
+  });
+
+  it("captures in the plan's mode, whatever the worker's own PRODUCER_WINDOWS_BEGINFRAME says", () => {
+    const optedInWorker = { ...resolveConfig(), windowsBeginFrame: true };
+    expect(chunkEngineConfig({ forceScreenshot: false }, optedInWorker).windowsBeginFrame).toBe(
+      false,
+    );
+    expect(
+      chunkEngineConfig({ forceScreenshot: false, windowsBeginFrame: true }, resolveConfig())
+        .windowsBeginFrame,
+    ).toBe(true);
   });
 });

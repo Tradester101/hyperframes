@@ -6,13 +6,14 @@
  * Supports CPU (libx264) and GPU encoding.
  */
 
+import { randomUUID } from "node:crypto";
+import { frameSequencePath } from "./extractedFrameIndex.js";
 import {
   closeSync,
   copyFileSync,
   existsSync,
   ftruncateSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
@@ -20,20 +21,27 @@ import {
   writeFileSync,
   writeSync,
 } from "fs";
-import { join, dirname, extname } from "path";
+import { join, dirname, extname, resolve } from "path";
 import { DEFAULT_CONFIG, type EngineConfig } from "../config.js";
 import {
   type GpuEncoder,
   getCachedGpuEncoder,
+  getCachedNvencPresets,
   getGpuEncoderName,
   buildVideoToolboxRateControlArgs,
   mapPresetForGpuEncoder,
 } from "../utils/gpuEncoder.js";
-import { type HdrTransfer, getHdrEncoderColorParams, hdrFrameTagsFilter } from "../utils/hdr.js";
+import {
+  type HdrTransfer,
+  getHdrEncoderColorParams,
+  hdrFrameTagsFilter,
+  streamColourTagArgs,
+} from "../utils/hdr.js";
 import { withEvenDimensionPad } from "../utils/evenDimensions.js";
 import {
   SDR_CAPTURE_TO_BT709_FILTER,
   SDR_RGB_TO_TAGGED_BT709_FILTER,
+  sdrFilterKeepingAlpha,
 } from "../utils/sdrCaptureColor.js";
 import {
   describeFfmpegFailure,
@@ -45,16 +53,26 @@ import {
 import { extractAudioMetadata } from "../utils/ffprobe.js";
 import { type Fps, fpsToFfmpegArg, fpsToNumber } from "@hyperframes/core";
 import type { EncoderOptions, EncodeResult, MuxResult } from "./chunkEncoder.types.js";
-import { appendVp9CpuUsedArg } from "./vp9Options.js";
+import { appendVp9CpuUsedArg, vp9Deadline } from "./vp9Options.js";
+import { describeVideoEncoderArgs, type VideoEncoderSettings } from "./videoEncoderSettings.js";
+import { appendSoftwareEncoderThreadsArg } from "./softwareEncoderThreads.js";
 import { appendRenderProvenanceArgs } from "../utils/renderProvenance.js";
+import { createStagingDir, toWin32LongPath } from "@hyperframes/core/atomic-file";
+import {
+  concatListInputArgs,
+  concatListText,
+  localContainerInputArgs,
+} from "@hyperframes/parsers/ff-binaries";
 
 export type { EncoderOptions, EncodeResult, MuxResult } from "./chunkEncoder.types.js";
 
 export const ENCODER_PRESETS = {
   draft: { preset: "ultrafast", quality: 28, codec: "h264" as const },
   standard: { preset: "medium", quality: 18, codec: "h264" as const },
-  high: { preset: "slow", quality: 15, codec: "h264" as const },
+  high: { preset: "fast", quality: 15, codec: "h264" as const },
 };
+
+export type ChromaSubsampling = "420" | "444";
 
 export interface EncoderPreset {
   preset: string;
@@ -66,16 +84,10 @@ export interface EncoderPreset {
 
 function appendEncodeTimeoutMessage(error: string, timedOut: boolean, timeoutMs: number): string {
   if (!timedOut) return error;
-  // Two independent reports of this exact timeout, both resolved by env vars
-  // that already exist but aren't named anywhere the user would see them at
-  // the point of failure — they had to go find FFMPEG_ENCODE_TIMEOUT_MS and
-  // PRODUCER_ENABLE_CHUNKED_ENCODE themselves. Name both here instead of
-  // just stating what happened.
   return (
-    `${error}\nFFmpeg killed after exceeding ffmpegEncodeTimeout (${timeoutMs} ms). ` +
-    "Long or high-frame-count renders may need more time: set FFMPEG_ENCODE_TIMEOUT_MS " +
-    "to a higher value (ms), or set PRODUCER_ENABLE_CHUNKED_ENCODE=true to encode in " +
-    "smaller chunks instead of one long-running ffmpeg process."
+    `${error}\nFFmpeg killed after writing no new frame for ffmpegEncodeTimeout (${timeoutMs} ms). ` +
+    "An encode that is still writing frames is never stopped; if this encoder legitimately " +
+    "pauses longer between frames, raise FFMPEG_ENCODE_TIMEOUT_MS (ms)."
   );
 }
 
@@ -102,6 +114,7 @@ export interface MuxVideoWithAudioOptions extends Partial<
    * depend on the file extension alone.
    */
   audioCodec?: "aac";
+  audioContainer?: "mov";
   /** Replaces `-i <videoPath>` (which is then unused), e.g. with a concat-demuxer input. */
   videoInputArgs?: readonly string[];
   /**
@@ -124,7 +137,9 @@ async function shouldCopyAacSidecar(
   if (KNOWN_NON_AAC_AUDIO_EXTENSIONS.has(audioExtension)) return false;
 
   try {
-    const metadata = await extractAudioMetadata(audioPath);
+    const metadata = options?.audioContainer
+      ? await extractAudioMetadata(audioPath, { inputContainer: options.audioContainer })
+      : await extractAudioMetadata(audioPath);
     return metadata.audioCodec === "aac";
   } catch {
     // Preserve the pre-existing fallback for invalid or unprobeable sidecars:
@@ -133,15 +148,37 @@ async function shouldCopyAacSidecar(
   }
 }
 
+/** ProRes profile names in the order users are told about them. */
+export const PRORES_PROFILE_NAMES = ["4444", "hq", "422", "lt", "proxy"] as const;
+export type ProresProfile = (typeof PRORES_PROFILE_NAMES)[number];
+
+/** The one table for `-profile:v` and pixel format; all but 4444 are 4:2:2 without alpha. */
+export const PRORES_PROFILES: Record<
+  ProresProfile,
+  { profile: string; pixelFormat: string; alpha: boolean }
+> = {
+  "4444": { profile: "4444", pixelFormat: "yuva444p10le", alpha: true },
+  hq: { profile: "3", pixelFormat: "yuv422p10le", alpha: false },
+  "422": { profile: "2", pixelFormat: "yuv422p10le", alpha: false },
+  lt: { profile: "1", pixelFormat: "yuv422p10le", alpha: false },
+  proxy: { profile: "0", pixelFormat: "yuv422p10le", alpha: false },
+};
+
+export function isProresProfile(value: unknown): value is ProresProfile {
+  return typeof value === "string" && (PRORES_PROFILE_NAMES as readonly string[]).includes(value);
+}
+
 /**
  * Get encoder preset for a given quality and output format.
  * WebM uses VP9 with alpha-capable pixel format; MP4 uses h264 (or h265 for HDR);
- * MOV uses ProRes 4444 with alpha for editor-compatible transparency.
+ * MOV uses ProRes 4444 with alpha for editor-compatible transparency, or a 422 profile without alpha.
  */
 export function getEncoderPreset(
   quality: "draft" | "standard" | "high",
   format: "mp4" | "webm" | "mov" = "mp4",
   hdr?: { transfer: HdrTransfer },
+  proresProfile: ProresProfile = "4444",
+  chromaSubsampling: ChromaSubsampling = "420",
 ): EncoderPreset {
   const base = ENCODER_PRESETS[quality];
   if (format === "webm") {
@@ -153,12 +190,8 @@ export function getEncoderPreset(
     };
   }
   if (format === "mov") {
-    return {
-      preset: "4444",
-      quality: base.quality,
-      codec: "prores",
-      pixelFormat: "yuva444p10le",
-    };
+    const { profile, pixelFormat } = PRORES_PROFILES[proresProfile];
+    return { preset: profile, quality: base.quality, codec: "prores", pixelFormat };
   }
   if (hdr) {
     return {
@@ -169,11 +202,11 @@ export function getEncoderPreset(
       hdr,
     };
   }
-  return { ...base, pixelFormat: "yuv420p" };
+  return { ...base, pixelFormat: chromaSubsampling === "444" ? "yuv444p" : "yuv420p" };
 }
 
 // Re-export GPU utilities so existing consumers that import from chunkEncoder still work.
-export { detectGpuEncoder, type GpuEncoder } from "../utils/gpuEncoder.js";
+export { detectGpuEncoder, getCachedGpuEncoder, type GpuEncoder } from "../utils/gpuEncoder.js";
 
 /** The `lockGopForChunkConcat` / `gopSize` pair, shared by every encoder entry point. */
 export interface LockedGopOptions {
@@ -229,11 +262,49 @@ export function lockedGopCodecParams(codec: "h264" | "h265", gopSize: number): s
   return codec === "h264" ? shared : `keyint=${gopSize}:min-keyint=${gopSize}:${shared}`;
 }
 
+/** Frames per keyframe interval: the nearest whole frame, never below one. */
+export function keyframeIntervalToGopSize(fps: Fps, seconds: number): number {
+  return Math.max(1, Math.round(fpsToNumber(fps) * seconds));
+}
+
+const BITRATE_PATTERN = /^(\d+(?:\.\d+)?)([kKmMgG]?)$/;
+
+function bitrateToBitsPerSecond(value: string): number {
+  const match = BITRATE_PATTERN.exec(value);
+  if (!match) throw new Error(`[chunkEncoder] invalid bitrate ${JSON.stringify(value)}`);
+  const unit = match[2]!.toLowerCase();
+  const scale = { g: 1_000_000_000, m: 1_000_000, k: 1_000 }[unit] ?? 1;
+  return Number(match[1]) * scale;
+}
+
+/** `-maxrate` / `-bufsize` for the VBV cap, written once for both arg builders. Buffer defaults to 2x. */
+export function appendRateCapArgs(
+  args: string[],
+  options: { codec?: string; maxBitrate?: string; bufferSize?: string },
+): void {
+  const { maxBitrate, bufferSize } = options;
+  if (maxBitrate === undefined) {
+    if (bufferSize !== undefined) throw new Error("[chunkEncoder] bufferSize requires maxBitrate");
+    return;
+  }
+  const codec = options.codec ?? "h264";
+  if (codec !== "h264" && codec !== "h265") {
+    throw new Error(`[chunkEncoder] maxBitrate is not supported for codec ${codec}`);
+  }
+  const cap = bitrateToBitsPerSecond(maxBitrate);
+  const buffer = bufferSize !== undefined ? bitrateToBitsPerSecond(bufferSize) : cap * 2;
+  if (cap <= 0 || buffer <= 0) {
+    throw new Error("[chunkEncoder] maxBitrate and bufferSize must be positive");
+  }
+  args.push("-maxrate", String(Math.round(cap)), "-bufsize", String(Math.round(buffer)));
+}
+
 export function buildEncoderArgs(
   options: EncoderOptions,
   inputArgs: string[],
   outputPath: string,
   gpuEncoder: GpuEncoder = null,
+  nvencPresets?: ReadonlySet<string>,
 ): string[] {
   const {
     fps,
@@ -258,8 +329,14 @@ export function buildEncoderArgs(
     options = { ...options, hdr: undefined };
   }
 
-  const args: string[] = [...inputArgs, "-r", fpsToFfmpegArg(fps)];
+  // Without -xerror, ffmpeg ends the video at the first frame file it cannot read and still exits 0.
+  const args: string[] = ["-xerror", ...inputArgs, "-r", fpsToFfmpegArg(fps)];
   const shouldUseGpu = useGpu && gpuEncoder !== null;
+  appendRateCapArgs(args, options);
+
+  // SDR frames are BT.709 pixels and are tagged so; HDR frames are BT.2020 with their transfer.
+  // HDR static mastering metadata goes only into the software libx265 params below.
+  args.push(...streamColourTagArgs(codec === "h265" ? options.hdr : undefined));
 
   if (codec === "h264" || codec === "h265") {
     if (shouldUseGpu) {
@@ -268,7 +345,7 @@ export function buildEncoderArgs(
 
       switch (gpuEncoder) {
         case "nvenc":
-          args.push("-preset", mapPresetForGpuEncoder("nvenc", preset));
+          args.push("-preset", mapPresetForGpuEncoder("nvenc", preset, nvencPresets));
           if (bitrate) args.push("-b:v", bitrate);
           else args.push("-cq", String(quality));
           break;
@@ -324,6 +401,7 @@ export function buildEncoderArgs(
     } else {
       const encoderName = codec === "h264" ? "libx264" : "libx265";
       args.push("-c:v", encoderName, "-preset", preset);
+      appendSoftwareEncoderThreadsArg(args, encoderName);
       if (bitrate) args.push("-b:v", bitrate);
       else args.push("-crf", String(quality));
 
@@ -386,9 +464,10 @@ export function buildEncoderArgs(
     }
   } else if (codec === "vp9") {
     args.push("-c:v", "libvpx-vp9", "-b:v", bitrate || "0", "-crf", String(quality));
-    args.push("-deadline", preset === "ultrafast" ? "realtime" : "good");
+    args.push("-deadline", vp9Deadline(preset));
     args.push("-row-mt", "1");
     appendVp9CpuUsedArg(args, vp9CpuUsed);
+    args.push("-vf", sdrFilterKeepingAlpha(pixelFormat));
 
     // `-auto-alt-ref 0` is mandatory for chunk concat-copy: libvpx-vp9's
     // alt-ref frames can reference frames in either direction inside a
@@ -418,46 +497,7 @@ export function buildEncoderArgs(
     return [...args, "-y", outputPath];
   }
 
-  // Color space metadata — tags the output so players interpret colors correctly.
-  //
-  // Default (no options.hdr): Chrome screenshots are sRGB/bt709 pixels and
-  // we tag them truthfully as bt709. Tagging as bt2020 when pixels are bt709
-  // causes browsers to apply the wrong color transform, producing visible
-  // orange/warm shifts.
-  //
-  // HDR (options.hdr provided): the caller asserts the input pixels are
-  // already in the BT.2020 color space (e.g. extracted HDR video frames or a
-  // pre-tagged source). We tag the output as BT.2020 + the corresponding
-  // transfer (smpte2084 for PQ, arib-std-b67 for HLG). HDR static mastering
-  // metadata (master-display, max-cll) is embedded only in the SW libx265
-  // path above; GPU H.265 + HDR carries the color tags but not the static
-  // metadata, which is acceptable for previews but not for HDR-aware delivery.
   if (codec === "h264" || codec === "h265") {
-    if (options.hdr) {
-      const transferTag = options.hdr.transfer === "pq" ? "smpte2084" : "arib-std-b67";
-      args.push(
-        "-colorspace:v",
-        "bt2020nc",
-        "-color_primaries:v",
-        "bt2020",
-        "-color_trc:v",
-        transferTag,
-        "-color_range",
-        "tv",
-      );
-    } else {
-      args.push(
-        "-colorspace:v",
-        "bt709",
-        "-color_primaries:v",
-        "bt709",
-        "-color_trc:v",
-        "bt709",
-        "-color_range",
-        "tv",
-      );
-    }
-
     // Range conversion: Chrome's full-range capture → limited/TV range; SDR also
     // converts to the BT.709 matrix it is tagged with.
     const hdrTags = options.hdr ? hdrFrameTagsFilter(options.hdr.transfer) : undefined;
@@ -510,6 +550,25 @@ export function buildEncoderArgs(
 
 const framesReader = (onFrames?: (frames: number) => void) =>
   onFrames && ffmpegStatsReader(({ frames }) => frames !== undefined && onFrames(frames));
+
+/** ffmpeg's frame read error, which the encoder summary pushes out of the stderr tail, and where it stopped. */
+function frameReadFailure(
+  stderr: string,
+  framePattern: string,
+  startNumber: number,
+  framesRead: number,
+  frameCount: number,
+): string {
+  const lines = stderr.match(/^.*(?:Error during demuxing|Could not open file).*$/gm) ?? [];
+  const readError = [...new Set(lines.map((line) => line.trim()))].join("; ");
+  if (!readError) return "";
+  const name = framePattern.replace(/%0(\d+)d/, (_, width: string) =>
+    String(startNumber + framesRead).padStart(Number(width), "0"),
+  );
+  const at = framesRead < frameCount ? ` at ${name} (${framesRead} of ${frameCount} read)` : "";
+  return `[FFmpeg] could not read a frame${at}: ${readError}\n`;
+}
+
 const secondsReader = (onSeconds?: (seconds: number) => void) =>
   onSeconds && ffmpegStatsReader(({ seconds }) => seconds !== undefined && onSeconds(seconds));
 
@@ -546,14 +605,19 @@ export async function encodeFramesFromDir(
     gpuEncoder = await getCachedGpuEncoder();
   }
 
-  const inputPath = join(framesDir, framePattern);
+  const inputPath = frameSequencePath(framesDir, framePattern);
   const inputArgs = ["-framerate", fpsToFfmpegArg(options.fps), "-i", inputPath];
-  const args = buildEncoderArgs(options, inputArgs, outputPath, gpuEncoder);
+  const nvencPresets = gpuEncoder === "nvenc" ? await getCachedNvencPresets() : undefined;
+  const args = buildEncoderArgs(options, inputArgs, outputPath, gpuEncoder, nvencPresets);
   const encodeTimeout = config?.ffmpegEncodeTimeout ?? DEFAULT_CONFIG.ffmpegEncodeTimeout;
+  let framesRead = 0;
   const result = await runFfmpeg(args, {
     signal,
     timeout: encodeTimeout,
-    onStderr: framesReader(onFramesEncoded),
+    onStderr: framesReader((frames) => {
+      framesRead = frames;
+      onFramesEncoded?.(frames);
+    }),
   });
   if (result.terminationReason === "abort") {
     return {
@@ -573,8 +637,9 @@ export async function encodeFramesFromDir(
       framesEncoded: 0,
       fileSize: 0,
       error: appendEncodeTimeoutMessage(
-        formatFfmpegError(result.exitCode, result.stderr),
-        result.terminationReason === "deadline",
+        frameReadFailure(result.stderr, framePattern, 0, framesRead, frameCount) +
+          formatFfmpegError(result.exitCode, result.stderr),
+        result.terminationReason === "inactivity",
         encodeTimeout,
       ),
       failureReason: isExternalFfmpegInterruption(result) ? "external_interruption" : undefined,
@@ -587,11 +652,12 @@ export async function encodeFramesFromDir(
     durationMs: Date.now() - startTime,
     framesEncoded: frameCount,
     fileSize,
+    encoder: describeVideoEncoderArgs(args),
   };
 }
 
 export function buildConcatArgs(concatListPath: string, outputPath: string): string[] {
-  const args = ["-f", "concat", "-safe", "0", "-i", concatListPath, "-c", "copy"];
+  const args = [...concatListInputArgs(concatListPath), "-c", "copy"];
   // The concat demuxer does not carry per-input container metadata into the
   // output, so provenance is re-asserted on the concatenated file.
   appendRenderProvenanceArgs(args, outputPath);
@@ -599,18 +665,13 @@ export function buildConcatArgs(concatListPath: string, outputPath: string): str
   return args;
 }
 
-/**
- * Sequence rather than a timestamp: two lists written in the same millisecond
- * into one directory would otherwise collide, and a concat that reads another
- * render's list produces a silently wrong video rather than an error.
- */
-let concatListSeq = 0;
-
-function writeConcatList(dir: string, inputPaths: readonly string[]): string {
-  concatListSeq += 1;
-  const listPath = join(dir, `concat-list-${process.pid}-${concatListSeq}.txt`);
-  const body = inputPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
-  writeFileSync(listPath, body, "utf-8");
+export function writeVideoConcatList(dir: string, inputPaths: readonly string[]): string {
+  const listPath = join(dir, `concat-list-${randomUUID()}.txt`);
+  const body = concatListText(
+    inputPaths.map((path) => resolve(path)),
+    { videoContainersOnly: true },
+  );
+  writeFileSync(listPath, body, { flag: "wx", mode: 0o600 });
   return listPath;
 }
 
@@ -637,7 +698,12 @@ export async function concatVideoFiles(
   // get their own chunk directory but can share an output directory.
   // The list is left on disk deliberately: it is removed with the work dir,
   // and `--debug` keeps both so a bad concat can be reproduced from its list.
-  const listPath = writeConcatList(dirname(firstInput), inputPaths);
+  let listPath: string;
+  try {
+    listPath = writeVideoConcatList(dirname(firstInput), inputPaths);
+  } catch (error) {
+    return { success: false, error: (error as Error).message, externalInterruption: false };
+  }
   const encodeTimeout = config?.ffmpegEncodeTimeout ?? DEFAULT_CONFIG.ffmpegEncodeTimeout;
   const result = await runFfmpeg(buildConcatArgs(listPath, outputPath), {
     signal,
@@ -648,7 +714,7 @@ export async function concatVideoFiles(
     success: false,
     error: appendEncodeTimeoutMessage(
       `Chunk concat failed: ${result.stderr.slice(-400)}`,
-      result.terminationReason === "deadline",
+      result.terminationReason === "inactivity",
       encodeTimeout,
     ),
     externalInterruption: isExternalFfmpegInterruption(result),
@@ -684,8 +750,9 @@ export async function encodeFramesChunkedConcat(
   mkdirSync(dirname(outputPath), { recursive: true });
   // Keep intermediates under the caller-owned output directory for its existing
   // cleanup/debug policy, but never reuse another invocation's chunk files.
-  const chunkDir = mkdtempSync(join(dirname(outputPath), "chunk-encode-"));
+  const chunkDir = createStagingDir(dirname(outputPath), "chunk-encode-");
   const chunkPaths: string[] = [];
+  let encoder: VideoEncoderSettings | undefined;
 
   for (let i = 0; i < chunkCount; i++) {
     if (signal?.aborted) {
@@ -706,7 +773,7 @@ export async function encodeFramesChunkedConcat(
         ? ".mov"
         : ".mp4";
     const chunkPath = join(chunkDir, `chunk_${String(i).padStart(4, "0")}${ext}`);
-    const inputPath = join(framesDir, framePattern);
+    const inputPath = frameSequencePath(framesDir, framePattern);
     const inputArgs = [
       "-framerate",
       fpsToFfmpegArg(options.fps),
@@ -719,22 +786,32 @@ export async function encodeFramesChunkedConcat(
     ];
     let gpuEncoder: GpuEncoder = null;
     if (options.useGpu) gpuEncoder = await getCachedGpuEncoder();
-    const args = buildEncoderArgs(options, inputArgs, chunkPath, gpuEncoder);
+    const nvencPresets = gpuEncoder === "nvenc" ? await getCachedNvencPresets() : undefined;
+    const args = buildEncoderArgs(options, inputArgs, chunkPath, gpuEncoder, nvencPresets);
+    encoder ??= describeVideoEncoderArgs(args);
     const encodeTimeout = config?.ffmpegEncodeTimeout ?? DEFAULT_CONFIG.ffmpegEncodeTimeout;
+    let framesRead = 0;
     const processResult = await runFfmpeg(args, {
       signal,
       timeout: encodeTimeout,
-      onStderr: framesReader(
-        onFramesEncoded && ((frames) => onFramesEncoded(startNumber + frames)),
-      ),
+      onStderr: framesReader((frames) => {
+        framesRead = frames;
+        onFramesEncoded?.(startNumber + frames);
+      }),
     });
     const chunkResult = {
       success: processResult.success,
       error: processResult.success
         ? undefined
         : appendEncodeTimeoutMessage(
-            `Chunk ${i} encode failed: ${processResult.stderr.slice(-400)}`,
-            processResult.terminationReason === "deadline",
+            frameReadFailure(
+              processResult.stderr,
+              framePattern,
+              startNumber,
+              framesRead,
+              framesInChunk,
+            ) + `Chunk ${i} encode failed: ${processResult.stderr.slice(-400)}`,
+            processResult.terminationReason === "inactivity",
             encodeTimeout,
           ),
     };
@@ -774,6 +851,7 @@ export async function encodeFramesChunkedConcat(
     durationMs: Date.now() - start,
     framesEncoded: files.length,
     fileSize,
+    encoder,
   };
 }
 
@@ -789,10 +867,18 @@ export async function muxVideoWithAudio(
   const outputDir = dirname(outputPath);
   if (!existsSync(outputDir)) mkdirSync(outputDir, { recursive: true });
 
-  const isWebm = outputPath.endsWith(".webm");
-  const isMov = outputPath.endsWith(".mov");
+  const outputExtension = extname(outputPath).toLowerCase();
+  const isWebm = outputExtension === ".webm";
+  const isMov = outputExtension === ".mov";
   const shouldCopyAudio = isWebm ? false : await shouldCopyAacSidecar(audioPath, config);
-  const args = [...(config?.videoInputArgs ?? ["-i", videoPath]), "-i", audioPath, "-c:v", "copy"];
+  const args = [
+    ...(config?.videoInputArgs ?? ["-i", videoPath]),
+    ...localContainerInputArgs(config?.audioContainer),
+    "-i",
+    audioPath,
+    "-c:v",
+    "copy",
+  ];
 
   if (isWebm) {
     args.push("-c:a", "libopus", "-b:a", "128k");
@@ -1020,8 +1106,10 @@ export async function applyFaststart(
 ): Promise<MuxResult> {
   // faststart is MP4-only (moves moov atom to file start for streaming).
   // WebM and MOV don't need it — skip the re-mux.
-  if (outputPath.endsWith(".webm") || outputPath.endsWith(".mov")) {
-    if (inputPath !== outputPath) copyFileSync(inputPath, outputPath);
+  if (/\.(webm|mov)$/i.test(outputPath)) {
+    if (inputPath !== outputPath) {
+      copyFileSync(toWin32LongPath(inputPath), toWin32LongPath(outputPath));
+    }
     return { success: true, outputPath, durationMs: 0 };
   }
   const args = ["-i", inputPath, "-c", "copy", "-movflags", "+faststart"];

@@ -34,8 +34,10 @@ export interface AssembleStageInput {
   job: RenderJob;
   /** Encoded video produced by `encodeStage` or `captureStreamingStage`. */
   videoOnlyPath: string;
-  /** Mixed audio path (only read when `hasAudio` is true). */
+  /** Mixed audio path (only read when `hasAudio` is true); `audioPeakVerified` skips copy re-probe. */
   audioOutputPath: string;
+  audioPeakVerified?: boolean;
+  audioPcmPath?: string;
   /** Final on-disk output. A directory when `format` is `"hls"`. */
   outputPath: string;
   hasAudio: boolean;
@@ -57,7 +59,7 @@ export interface AssembleStageResult {
   assembleMs: number;
 }
 
-function recordLimiterAttenuation(job: RenderJob, audioLoweredDb: number | undefined): void {
+export function recordLimiterAttenuation(job: RenderJob, audioLoweredDb: number | undefined): void {
   if (audioLoweredDb === undefined) return;
   job.audioLoweredDb = audioLoweredDb;
   const ceiling = `−${Math.abs(AAC_DELIVERY_TRUE_PEAK_DBFS)} dBTP`;
@@ -116,6 +118,8 @@ async function assembleOutput(
     const normalizeResult = await padOrTrimAudioToVideoFrameCount({
       videoPath: videoOnlyPath,
       audioPath: audioOutputPath,
+      sourcePath: input.audioPcmPath,
+      inputPeakVerified: input.audioPeakVerified,
       outputPath: normalizedAudioPath,
       signal: abortSignal,
       timeoutMs: ffmpegProcessTimeout,

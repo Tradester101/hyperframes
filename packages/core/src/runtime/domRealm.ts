@@ -46,6 +46,10 @@ interface NodeLike {
   readonly localName?: unknown;
 }
 
+export function isDomNode(value: unknown): value is Node {
+  return value != null && typeof (value as NodeLike).nodeType === "number";
+}
+
 /** Any element node, from any realm (HTML, SVG, MathML). Mirrors `instanceof Element`. */
 export function isElementNode(value: unknown): value is Element {
   return value != null && (value as NodeLike).nodeType === 1;
@@ -74,6 +78,11 @@ export function isVideoElement(value: unknown): value is HTMLVideoElement {
 /** `<audio>`, from any realm. Mirrors `instanceof HTMLAudioElement`. */
 export function isAudioElement(value: unknown): value is HTMLAudioElement {
   return isHtmlTag(value, "audio");
+}
+
+/** `<source>`, from any realm. Mirrors `instanceof HTMLSourceElement`. */
+export function isSourceElement(value: unknown): value is HTMLSourceElement {
+  return isHtmlTag(value, "source");
 }
 
 /** `<video>` or `<audio>`, from any realm. Mirrors `instanceof HTMLMediaElement`. */

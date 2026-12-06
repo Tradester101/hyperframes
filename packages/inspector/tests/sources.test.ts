@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TraceMap, originalPositionFor } from "@jridgewell/trace-mapping";
 import { Sources, mergeSnippets, fingerprint } from "../src/sources";
 import { fingerprint as liveFingerprint } from "../src/live";
 import { PREVIEW_IGNORED_DIRS } from "../../core/src/projectFolders";
@@ -109,6 +110,68 @@ describe("source records", () => {
       dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true }));
     }
   });
+  it("maps indented and post-comment statements back through TraceMap originalPositionFor and Sources.mapper", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "inspect-strip-map-"));
+    try {
+      const scriptBody = [
+        "// header comment",
+        'const a = 1; /* mid-line comment */ gsap.to("#first", { x: 50 });',
+        '  gsap.to("#second", { y: 80 });',
+      ].join("\n");
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head></head><body><div data-composition-id="root" data-start="0" data-duration="10" data-width="1920" data-height="1080"><h1 id="first">A</h1><h2 id="second">B</h2></div><script>\n${scriptBody}\n</script></body></html>`,
+      );
+      const maps: BundleScriptProvenance[] = [];
+      const mapped = await bundleToSingleHtml(dir, {
+        runtime: "placeholder",
+        staticGuard: false,
+        scriptProvenance: (p) => maps.push(p),
+      });
+      const entry = maps.find((m) => m.input.includes("#first"))!;
+      expect(entry).toBeDefined();
+      expect(entry.sourceURL).toMatch(/^hf-inspect-[a-f0-9]+\.js$/);
+      const trace = new TraceMap(entry.sourceMap);
+      const outLines = entry.output.split("\n");
+      const inLines = entry.input.split("\n");
+
+      const firstOutLine = outLines.findIndex((line) => line.includes('gsap.to("#first"'));
+      const firstOutCol = outLines[firstOutLine]!.indexOf('gsap.to("#first"');
+      const firstInLine = inLines.findIndex((line) => line.includes('gsap.to("#first"'));
+      const firstInCol = inLines[firstInLine]!.indexOf('gsap.to("#first"');
+      expect(
+        originalPositionFor(trace, { line: firstOutLine + 1, column: firstOutCol }),
+      ).toMatchObject({
+        line: firstInLine + 1,
+        column: firstInCol,
+      });
+
+      const secondOutLine = outLines.findIndex((line) => line.includes('gsap.to("#second"'));
+      const secondOutCol = outLines[secondOutLine]!.indexOf('gsap.to("#second"');
+      const secondInLine = inLines.findIndex((line) => line.includes('gsap.to("#second"'));
+      const secondInCol = inLines[secondInLine]!.indexOf('gsap.to("#second"');
+      expect(
+        originalPositionFor(trace, { line: secondOutLine + 1, column: secondOutCol }),
+      ).toMatchObject({
+        line: secondInLine + 1,
+        column: secondInCol,
+      });
+
+      const mapper = new Sources(dir).mapper(mapped, maps);
+      const firstSnippets = mapper(
+        `Error\n    at ${entry.sourceURL}:${firstOutLine + 1}:${firstOutCol + 1}`,
+        0,
+      );
+      expect(firstSnippets[0]?.code).toContain('gsap.to("#first"');
+      const secondSnippets = mapper(
+        `Error\n    at ${entry.sourceURL}:${secondOutLine + 1}:${secondOutCol + 1}`,
+        1,
+      );
+      expect(secondSnippets[0]?.code).toContain('gsap.to("#second"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("finds an element's tag before its served data-hf-id reaches the source", () => {
     const dir = mkdtempSync(join(tmpdir(), "inspect-source-"));
     try {
@@ -128,6 +191,74 @@ describe("source records", () => {
       expect(source.markup(served, 0)?.code).toContain('<span id="t" class="w">');
       const twin = { ...served, tag: "i", id: "", classes: ["dot"] };
       expect(source.markup(twin, 0)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("gives a caller inside a large wrapper as its call line, keeping the creation it encloses", () => {
+    const dir = mkdtempSync(join(tmpdir(), "inspect-caller-"));
+    try {
+      const filler = Array.from({ length: 80 }, (_, n) => `  const step${n} = ${n} * 2;`).join(
+        "\n",
+      );
+      const html = `<html><body><script>\n(function () {\n${filler}\n  gsap.to("#title", { x: 100 });\n})();\n</script></body></html>`;
+      writeFileSync(join(dir, "index.html"), html);
+      const lines = html.split("\n");
+      const at = (text: string) => lines.findIndex((line) => line.includes(text)) + 1;
+      const stack = [
+        `at http://127.0.0.1:4000/index.html:${at("gsap.to")}:3`,
+        `at http://127.0.0.1:4000/index.html:${at("})();")}:1`,
+      ].join("\n");
+      const [creation, caller, ...rest] = new Sources(dir).mapper(html, [])(stack, 0);
+      expect(creation.kind).toEqual(["animation creation"]);
+      expect(creation.code.trim()).toBe('gsap.to("#title", { x: 100 });');
+      expect(caller.kind).toEqual(["animation caller"]);
+      expect(caller.code).toBe("})();\n");
+      expect(rest).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("indexes only the files the inspected document was bundled from", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "inspect-served-"));
+    try {
+      mkdirSync(join(dir, "compositions"));
+      mkdirSync(join(dir, "mockups"));
+      writeFileSync(join(dir, "theme.css"), ".title { color: red; }\n");
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head><link rel="stylesheet" href="theme.css"></head><body><div id="stage" data-composition-id="root" data-start="0" data-duration="4" data-width="1920" data-height="1080"><h1 id="title" class="title">Hi</h1><div data-composition-id="scene" data-composition-src="compositions/scene.html" data-start="0" data-duration="2"></div></div><script>window.__timelines={};</script></body></html>`,
+      );
+      writeFileSync(
+        join(dir, "compositions/scene.html"),
+        `<template id="scene-template"><div data-composition-id="scene" data-width="1920" data-height="1080"><p class="line">Yo</p><style>.line { font-size: 40px; }</style></div></template>`,
+      );
+      writeFileSync(
+        join(dir, "mockups/a.html"),
+        `<style>.title { color: green; }</style><h1 id="title" class="title">Mock</h1><script>const mock = 1;</script>`,
+      );
+      const reads: string[] = [];
+      await bundleToSingleHtml(dir, { onRead: (path) => reads.push(path) });
+      const files = (sources: Sources) =>
+        [...new Set(sources.cssRules.map((rule) => rule.file))].sort();
+      expect(files(new Sources(dir))).toEqual([
+        "compositions/scene.html",
+        "mockups/a.html",
+        "theme.css",
+      ]);
+      const served = new Sources(dir, reads);
+      expect(files(served)).toEqual(["compositions/scene.html", "theme.css"]);
+      expect(served.chunks.some((chunk) => chunk.file === "mockups/a.html")).toBe(false);
+      const title = {
+        ref: "r",
+        tag: "h1",
+        id: "title",
+        hfId: null,
+        classes: ["title"],
+        composition: "root",
+      };
+      expect(new Sources(dir).markup(title, 0)).toBeNull();
+      expect(served.markup(title, 0)?.file).toBe("index.html");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

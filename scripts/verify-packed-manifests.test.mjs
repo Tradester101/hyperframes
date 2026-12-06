@@ -1,18 +1,23 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { Worker } from "node:worker_threads";
 import {
+  parsePackJson,
+  ageBlockedPackages,
   CONSUMER_TSCONFIG,
   countTypeErrorsByPackage,
   installConsumer,
+  keepPackedTarballs,
   listPackedExportContracts,
   listPackageSizeIssues,
   listPackedJavaScriptImportIssues,
+  listPackedRemoteCssUrls,
+  listPackedTestFiles,
   packageExportSpecifier,
   renderBrowserConsumer,
   renderTypeConsumer,
@@ -22,19 +27,107 @@ import {
 const TSC = join(import.meta.dirname, "..", "node_modules", "typescript", "bin", "tsc");
 
 describe("packed manifest verifier", () => {
+  it("reads pack JSON after lifecycle output and refuses malformed results", () => {
+    const record = { filename: "/tmp/share.tgz" };
+    assert.deepEqual(
+      parsePackJson(
+        `> share prepare\n> npm run build\n\n${JSON.stringify(record, null, 2)}\n`,
+        "share",
+      ),
+      [record],
+    );
+    assert.deepEqual(parsePackJson(JSON.stringify([record]), "share"), [record]);
+    assert.throws(() => parsePackJson("build failed", "share"), /Could not parse/);
+  });
   it("passes a package inside its size budget", () => {
     const budget = { packed: 1000, unpacked: 4000 };
     assert.deepEqual(listPackageSizeIssues("pkg", { packed: 950, unpacked: 3900 }, budget), []);
   });
 
-  it("fails a package over its size budget", () => {
+  it("passes a package a few hundred bytes over its budget, within 1%", () => {
+    const budget = { packed: 73369, unpacked: 266805 };
+    // The sizes the 0.8.187 publish job measured for aws-lambda: 115 B and 208 B over.
+    assert.deepEqual(listPackageSizeIssues("pkg", { packed: 73484, unpacked: 267013 }, budget), []);
+    assert.deepEqual(
+      listPackageSizeIssues(
+        "pkg",
+        { packed: 1010, unpacked: 4040 },
+        {
+          packed: 1000,
+          unpacked: 4000,
+        },
+      ),
+      [],
+    );
+  });
+
+  it("fails a package more than 1% over its size budget", () => {
     const issues = listPackageSizeIssues(
       "pkg",
-      { packed: 1001, unpacked: 3900 },
+      { packed: 1011, unpacked: 3900 },
       { packed: 1000, unpacked: 4000 },
     );
     assert.equal(issues.length, 1);
-    assert.match(issues[0], /pkg packed size 1001 bytes is over its budget of 1000/);
+    assert.match(
+      issues[0],
+      /pkg packed size 1011 bytes is over its budget of 1000 by more than 1%/,
+    );
+  });
+
+  it("names the budget to raise to when a package is over", () => {
+    const issues = listPackageSizeIssues(
+      "pkg",
+      { packed: 1011, unpacked: 3900 },
+      { packed: 1000, unpacked: 4000 },
+    );
+    assert.match(issues[0], /raise the budget to 1062 in/);
+  });
+
+  // fails without the fix: a budget raised to the bare measured size passed, and the next queued change crossed it
+  it("refuses a budget a change raised without its 5% headroom", () => {
+    const issues = listPackageSizeIssues(
+      "@hyperframes/inspector",
+      { packed: 943048, unpacked: 3900 },
+      { packed: 945000, unpacked: 4000 },
+      { packed: 933584, unpacked: 4000 },
+    );
+    assert.equal(issues.length, 1);
+    assert.match(issues[0], /packed budget was raised to 945000, .*raise it to 990201 in/);
+  });
+
+  it("lets two queued changes that each grow a package about 1% both pass once the first raise keeps headroom", () => {
+    const base = { packed: 1000, unpacked: 4000 };
+    // The first change grows packed to 1040 and has to raise its budget.
+    assert.equal(
+      listPackageSizeIssues(
+        "pkg",
+        { packed: 1040, unpacked: 3900 },
+        { ...base, packed: 1040 },
+        base,
+      ).length,
+      1,
+    );
+    const raised = { ...base, packed: 1092 };
+    assert.deepEqual(
+      listPackageSizeIssues("pkg", { packed: 1040, unpacked: 3900 }, raised, base),
+      [],
+    );
+    // The second change, queued behind it, adds about 1.2%: the merge group holds both.
+    assert.deepEqual(listPackageSizeIssues("pkg", { packed: 1053, unpacked: 3900 }, raised), []);
+    assert.equal(
+      listPackageSizeIssues("pkg", { packed: 1053, unpacked: 3900 }, { ...base, packed: 1040 })
+        .length,
+      1,
+    );
+  });
+
+  it("judges a raise only where the base's budgets were read, and never an unchanged budget", () => {
+    const budget = { packed: 945000, unpacked: 4000 };
+    assert.deepEqual(listPackageSizeIssues("pkg", { packed: 943048, unpacked: 3900 }, budget), []);
+    assert.deepEqual(
+      listPackageSizeIssues("pkg", { packed: 943048, unpacked: 3900 }, budget, budget),
+      [],
+    );
   });
 
   it("makes a budget follow a package down once it shrinks", () => {
@@ -159,6 +252,68 @@ describe("packed manifest verifier", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  it("ignores JSDoc type imports and string examples while checking executable imports", () => {
+    withPackedFiles(
+      {
+        "src/index.mjs": `/** @typedef {import("./types").Host} Host */\nconst example = 'import("./example")';\nimport("./missing");\n`,
+      },
+      ["src/index.mjs"],
+      (tarball, files) => {
+        assert.deepEqual(listPackedJavaScriptImportIssues(tarball, files), [
+          "src/index.mjs:3 imports ./missing",
+        ]);
+      },
+    );
+  });
+  // fails without the fix: a packed stylesheet could load fonts from a CDN that strict hosts refuse.
+  it("names every test file a tarball would ship", () => {
+    const files = new Set([
+      "dist/index.js",
+      "terraform/workflow.test.ts",
+      "src/a/Dock.test.tsx",
+      "src/__tests__/fixture.json",
+      "src/testing.ts",
+      "src/contest.ts",
+      "dist/latest.js",
+    ]);
+    assert.deepEqual(listPackedTestFiles(files), [
+      "src/__tests__/fixture.json",
+      "src/a/Dock.test.tsx",
+      "terraform/workflow.test.ts",
+    ]);
+  });
+
+  it("reports packed CSS that loads a file from another server", () => {
+    withPackedFiles(
+      {
+        "dist/style.css":
+          '@font-face{src:url("https://cdn.example/a.woff2")}\n.b{background:url(//cdn.example/b.png)}\n',
+        "src/theme.css": "@import 'https://cdn.example/c.css';\n",
+      },
+      ["dist/style.css", "src/theme.css"],
+      (tarball, files) => {
+        assert.deepEqual(listPackedRemoteCssUrls(tarball, files).sort(), [
+          "dist/style.css:1 loads https://cdn.example/a.woff2",
+          "dist/style.css:2 loads //cdn.example/b.png",
+          "src/theme.css:1 loads https://cdn.example/c.css",
+        ]);
+      },
+    );
+  });
+
+  it("passes packed CSS whose files are relative or inline", () => {
+    withPackedFiles(
+      {
+        "dist/style.css":
+          '@font-face{src:url("./fonts/a.woff2")}\n.b{background:url(data:image/png;base64,AA==)}\n.c{--d:"https://not-a-url-call"}\n',
+      },
+      ["dist/style.css"],
+      (tarball, files) => {
+        assert.deepEqual(listPackedRemoteCssUrls(tarball, files), []);
+      },
+    );
+  });
 
   it("passes explicit relative JavaScript imports whose target is packed", () => {
     withPackedFiles(
@@ -353,6 +508,30 @@ async function withRegistry(name, versions, run) {
   }
 }
 
+describe("ageBlockedPackages", () => {
+  const blockedBy = (first, second, name, range) =>
+    `Resolving dependencies\nerror: No version matching "${first}" found for specifier "${second}" (blocked by minimum-release-age: 86400 seconds)\nerror: ${name}@${range} failed to resolve\n`;
+
+  it("names the package whichever order bun quotes it in", () => {
+    assert.deepEqual(ageBlockedPackages(blockedBy("fake-dep", "^1.1.0", "fake-dep", "^1.1.0")), [
+      "fake-dep",
+    ]);
+    assert.deepEqual(ageBlockedPackages(blockedBy("^1.1.0", "fake-dep", "fake-dep", "^1.1.0")), [
+      "fake-dep",
+    ]);
+    assert.deepEqual(
+      ageBlockedPackages(blockedBy("^2.0.1", "@scope/pkg", "@scope/pkg", "^2.0.1")),
+      ["@scope/pkg"],
+    );
+  });
+
+  it("names none when bun's output does not say which token is the package", () => {
+    const unpaired = `error: No version matching "^1.1.0" found for specifier "fake-dep" (blocked by minimum-release-age: 86400 seconds)\n`;
+    assert.equal(ageBlockedPackages(unpaired), null);
+    assert.equal(ageBlockedPackages("error: fake-dep@^9.0.0 failed to resolve\n"), null);
+  });
+});
+
 describe("packed consumer install", () => {
   /** Installs `deps` into a fresh consumer against the registry; returns the installed fake-dep version. */
   function install(registry, dir, deps) {
@@ -397,5 +576,18 @@ describe("packed consumer install", () => {
     await withRegistry("fake-dep", versions, (registry, dir) =>
       assert.throws(() => install(registry, dir, { "missing-dep": "^1.0.0" }), /missing-dep/),
     );
+  });
+});
+
+describe("keepPackedTarballs", () => {
+  it("copies the tarballs and nothing else", () => {
+    const from = mkdtempSync(join(tmpdir(), "keep-from-"));
+    const to = join(mkdtempSync(join(tmpdir(), "keep-to-")), "out");
+    writeFileSync(join(from, "a-1.0.0.tgz"), "a");
+    writeFileSync(join(from, "notes.txt"), "x");
+    keepPackedTarballs(from, to);
+    assert.deepEqual(readdirSync(to), ["a-1.0.0.tgz"]);
+    assert.equal(readFileSync(join(to, "a-1.0.0.tgz"), "utf8"), "a");
+    rmSync(from, { recursive: true, force: true });
   });
 });

@@ -1,7 +1,10 @@
 import { scanHtmlOpeningTags, decodeAuthoredAttribute } from "@hyperframes/parsers";
-import { statSync } from "node:fs";
+import { type BigIntStats, statSync } from "node:fs";
+import { sourceVersion } from "./proxyCacheKey.js";
 import { realpath } from "./safePath.js";
 import { sep } from "node:path";
+import { findFfBinary } from "@hyperframes/parsers/ff-binaries";
+import { ffmpegHasHdrFilters } from "./hdrFilters.js";
 import { rewriteAssetPath } from "@hyperframes/parsers/asset-paths";
 import {
   cleanAssetUrl,
@@ -9,7 +12,12 @@ import {
   isUnresolvedAssetPlaceholder,
   resolveExistingLocalAsset as resolveAsset,
 } from "@hyperframes/parsers/asset-resolution";
-import { pixelFormatHasAlpha, probeMediaMetadata, type FfprobeRunner } from "./mediaMetadata.js";
+import {
+  isHeavyForPreview,
+  type PreviewProxyBox,
+  type PreviewSourceFacts,
+} from "@hyperframes/core";
+import { probeMediaMetadata, type FfprobeRunner } from "./mediaMetadata.js";
 
 /**
  * One reusable answer to "what codec is this asset, and is it browser-hostile?",
@@ -24,9 +32,13 @@ export interface AssetCodecFacts {
    * when no representative mime exists (ProRes: browsers never decode it, so
    * the runtime always proxies rather than probing `canPlayType`). */
   representativeMime: string | null;
-  /** Source carries an alpha channel (ffprobe pix_fmt). Alpha sources use a
+  /** Source carries an alpha channel (`MediaMetadata.hasAlpha`). Alpha sources use a
    * VP8/WebM proxy so their transparency is preserved across Chromium builds. */
   hasAlpha: boolean;
+  /** Size, bit depth and bitrate, for deciding whether a playable file deserves a lighter copy. */
+  source?: PreviewSourceFacts;
+  /** ffprobe's `pix_fmt`: H.264 plays in browsers only as 8-bit 4:2:0. */
+  pixelFormat?: string;
 }
 
 /** Server-root-relative URL pathname -> that asset's codec facts. */
@@ -46,8 +58,8 @@ export interface BrowserHostileCodec {
 }
 
 /**
- * Browser-hostile codec table v1. One exported constant so extending it is a
- * one-line change. `ffprobe` cannot emit exact RFC 6381 codec strings, so
+ * Browser-hostile codec table v1: the codecs with a known answer; one not here and not in
+ * `BROWSER_PLAYABLE_CODECS` is hostile too. `ffprobe` cannot emit exact RFC 6381 codec strings, so
  * these `representativeMime` values are deliberately coarse (a false
  * positive costs one proxy transcode, never correctness; a false negative is
  * rescued by the runtime's reactive zero-videoWidth swap).
@@ -59,24 +71,43 @@ export const BROWSER_HOSTILE_CODECS: Record<string, BrowserHostileCodec> = {
   hevc: { representativeMime: 'video/mp4; codecs="hvc1.1.6.L120.B0"', prewarm: true },
   prores: { representativeMime: null, prewarm: true },
   theora: { representativeMime: 'video/ogg; codecs="theora"', prewarm: true },
+  mpeg4: { representativeMime: null, prewarm: true },
+  mjpeg: { representativeMime: null, prewarm: true },
+  mpeg2video: { representativeMime: null, prewarm: true },
+  dnxhd: { representativeMime: null, prewarm: true },
   // Every mainstream engine decodes AV1 and VP9, so canPlayType keeps the
   // original and only the rare browser that cannot pays for a transcode.
   av1: { representativeMime: 'video/mp4; codecs="av01.0.08M.08"', prewarm: false },
   vp9: { representativeMime: 'video/webm; codecs="vp09.00.10.08"', prewarm: false },
 };
 
+const BROWSER_PLAYABLE_CODECS: ReadonlySet<string> = new Set(["h264", "vp8"]);
+
+const UNLISTED_HOSTILE: BrowserHostileCodec = { representativeMime: null, prewarm: true };
+
+/** The only H.264 pixel formats browsers decode: 8-bit 4:2:0. A 10-bit or 4:2:2/4:4:4 H.264 file shows blank. */
+const BROWSER_H264_PIXEL_FORMATS: ReadonlySet<string> = new Set(["yuv420p", "yuvj420p"]);
+
 /** `Object.hasOwn` rather than a bare index: a codec named `constructor` or
  * `toString` would otherwise resolve against `Object.prototype`. */
-function hostileCodecEntry(codecName: string): BrowserHostileCodec | undefined {
-  return Object.hasOwn(BROWSER_HOSTILE_CODECS, codecName)
-    ? BROWSER_HOSTILE_CODECS[codecName]
-    : undefined;
+function hostileCodecEntry(
+  codecName: string,
+  pixelFormat?: string,
+): BrowserHostileCodec | undefined {
+  if (Object.hasOwn(BROWSER_HOSTILE_CODECS, codecName)) return BROWSER_HOSTILE_CODECS[codecName];
+  if (codecName === "h264" && pixelFormat && !BROWSER_H264_PIXEL_FORMATS.has(pixelFormat))
+    return UNLISTED_HOSTILE;
+  return BROWSER_PLAYABLE_CODECS.has(codecName) ? undefined : UNLISTED_HOSTILE;
+}
+
+export function browsersCannotDecode(codecName: string, pixelFormat?: string): boolean {
+  return hostileCodecEntry(codecName, pixelFormat)?.prewarm === true;
 }
 
 /** The pre-warm gate: true only for codecs with no cross-platform browser
  * decode, so some client will ask. See `BrowserHostileCodec.prewarm`. */
 export function shouldPrewarmProxy(facts: AssetCodecFacts): boolean {
-  return hostileCodecEntry(facts.codecName)?.prewarm === true;
+  return browsersCannotDecode(facts.codecName, facts.pixelFormat);
 }
 
 // Per process, and deliberately in one unit — a call to `resolveProxy` — so
@@ -150,6 +181,8 @@ export const PROXY_VARIANT_CONFIG: Record<
   vp8: { extension: ".webm", contentType: "video/webm" },
 };
 
+export const PROXY_STILL_EXTENSION = ".jpg";
+
 export function isProxyVariant(value: string): value is ProxyVariant {
   return Object.hasOwn(PROXY_VARIANT_CONFIG, value);
 }
@@ -176,20 +209,38 @@ export type MediaProxyEligibility =
   | { eligible: true }
   | { eligible: false; reason: MediaProxyIneligibilityReason };
 
-/** Single policy gate shared by proactive scans and on-demand proxy routes. */
-export function decideMediaProxyEligibility(facts: AssetCodecFacts | null): MediaProxyEligibility {
+/**
+ * Single policy gate shared by proactive scans and on-demand proxy routes. A file Chrome can play is
+ * eligible only for a lighter copy (`lightBox`, the box that request asks for) and only when it is heavy there.
+ */
+export function decideMediaProxyEligibility(
+  facts: AssetCodecFacts | null,
+  lightBox?: PreviewProxyBox,
+): MediaProxyEligibility {
   if (!facts) return { eligible: false, reason: "unknown_codec" };
-  if (!facts.browserHostile) return { eligible: false, reason: "browser_safe_codec" };
-  return { eligible: true };
+  if (facts.browserHostile) return { eligible: true };
+  if (lightBox && facts.source && isHeavyForPreview(facts.source, lightBox)) {
+    return { eligible: true };
+  }
+  return { eligible: false, reason: "browser_safe_codec" };
 }
 
-function codecFactsFor(codecName: string, hasAlpha: boolean): AssetCodecFacts {
-  const hostile = hostileCodecEntry(codecName);
+function codecFactsFor(
+  codecName: string,
+  hasAlpha: boolean,
+  source?: PreviewSourceFacts,
+  toneMapsToSdr = false,
+  pixelFormat?: string,
+): AssetCodecFacts {
+  const hostile = hostileCodecEntry(codecName, pixelFormat);
   return {
     codecName,
-    browserHostile: hostile !== undefined,
-    representativeMime: hostile?.representativeMime ?? null,
+    browserHostile: hostile !== undefined || toneMapsToSdr,
+    // An HDR clip is never 'playable' for preview, whatever its codec: it takes the SDR copy the export uses.
+    representativeMime: toneMapsToSdr ? null : (hostile?.representativeMime ?? null),
     hasAlpha,
+    ...(source && { source }),
+    ...(pixelFormat && { pixelFormat }),
   };
 }
 
@@ -205,18 +256,35 @@ async function probeCodecFacts(
   if (metadata.kind !== "video") return null;
   const codecName = metadata.color.codecName;
   if (!codecName) return null;
-  return codecFactsFor(codecName, pixelFormatHasAlpha(metadata.color.pixelFormat));
+  const hasAlpha = metadata.hasAlpha === true;
+  const toneMaps = !hasAlpha && (await toneMapsHdr(metadata.color.hdrTransfer));
+  return codecFactsFor(codecName, hasAlpha, metadata.source, toneMaps, metadata.color.pixelFormat);
+}
+
+let warnedNoHdrFilters = false;
+
+/** An HDR video previews through the same tone-mapped copy the SDR export uses, so the two match. */
+async function toneMapsHdr(hdrTransfer: string | null): Promise<boolean> {
+  if (hdrTransfer !== "pq" && hdrTransfer !== "hlg") return false;
+  const ffmpegPath = findFfBinary("ffmpeg");
+  if (ffmpegPath && (await ffmpegHasHdrFilters(ffmpegPath))) return true;
+  if (!warnedNoHdrFilters) {
+    warnedNoHdrFilters = true;
+    console.warn(
+      `[hyperframes] A video in this project is HDR, but this ffmpeg has no zscale/tonemap (libzimg), so the preview plays it as the browser shows it and will not match an SDR export. Install an ffmpeg with libzimg.`,
+    );
+  }
+  return false;
 }
 
 interface CachedAssetProbe {
   /** The file a symlinked path pointed at, so retargeting the link is a miss. */
   target: string;
-  mtimeMs: number;
-  size: number;
+  version: string;
   facts: AssetCodecFacts | null;
 }
 
-/** Per (path, mtime) probe cache. Construct one per project/server lifetime
+/** Per (path, file version) probe cache. Construct one per project/server lifetime
  * and reuse it across scans; a fresh instance defeats the caching benefit. */
 export type MediaCodecProbeCache = Map<string, CachedAssetProbe>;
 
@@ -242,36 +310,35 @@ function rememberProbeResult(
   cache.set(filePath, result);
 }
 
+function fileState(path: string): { target: string; version: string } | null {
+  try {
+    return { target: realpath(path), version: sourceVersion(statSync(path, { bigint: true })) };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Codec facts for one video, cached per path until its target, mtime or size changes; a hit skips
- * `runner`. Never throws: no video stream or a failed probe gives `null`, and a failed probe is not cached.
+ * Codec facts for one video, cached per path until its target or version changes; a hit skips `runner`. Never
+ * throws: no video stream, a failed probe or a file other than `checked` gives `null`; only a steady file is cached.
  */
 export async function probeAssetCodec(
   filePath: string,
   runner?: FfprobeRunner,
   cache: MediaCodecProbeCache = defaultProbeCache,
+  checked?: BigIntStats,
 ): Promise<AssetCodecFacts | null> {
-  let stat: ReturnType<typeof statSync>;
-  let target: string;
-  try {
-    stat = statSync(filePath);
-    target = realpath(filePath);
-  } catch {
-    return null;
-  }
+  const now = fileState(filePath);
+  if (!now || (checked && now.version !== sourceVersion(checked))) return null;
   const cached = cache.get(filePath);
-  if (
-    cached &&
-    cached.target === target &&
-    cached.mtimeMs === stat.mtimeMs &&
-    cached.size === stat.size
-  ) {
+  if (cached && cached.target === now.target && cached.version === now.version) {
     rememberProbeResult(cache, filePath, cached);
     return cached.facts;
   }
   const facts = await probeCodecFacts(filePath, runner);
   if (facts === undefined) return null;
-  rememberProbeResult(cache, filePath, { target, mtimeMs: stat.mtimeMs, size: stat.size, facts });
+  if (fileState(filePath)?.version !== now.version) return checked ? null : facts;
+  rememberProbeResult(cache, filePath, { ...now, facts });
   return facts;
 }
 
@@ -347,20 +414,12 @@ export interface ScanProjectMediaCodecMapOptions {
   runner?: FfprobeRunner;
 }
 
-/**
- * Scans a project's composition HTML for local `<video src>` references and
- * returns the injection map: root-relative URL pathname -> codec facts.
- * Best-effort throughout — a video whose codec can't be determined (missing
- * ffprobe, probe error, no video stream) is simply omitted, never thrown.
- */
-export async function scanProjectMediaCodecMap(
+async function probeProjectAssets(
   projectDir: string,
   htmlSources: HtmlSourceLike[],
-  options: ScanProjectMediaCodecMapOptions = {},
-): Promise<MediaCodecMap> {
+  options: ScanProjectMediaCodecMapOptions,
+): Promise<Array<[string, AssetCodecFacts | null]>> {
   const candidates = collectLocalVideoAssets(projectDir, htmlSources);
-  if (candidates.size === 0) return {};
-
   const cache = options.cache ?? defaultProbeCache;
   const entries = [...candidates.entries()]; // [resolvedPath, rootRelativePathname]
   const facts = new Array<AssetCodecFacts | null>(entries.length).fill(null);
@@ -376,11 +435,40 @@ export async function scanProjectMediaCodecMap(
       }
     }),
   );
+  return entries.map(([, pathname], index) => [pathname, facts[index] ?? null]);
+}
 
-  const map: MediaCodecMap = {};
-  entries.forEach(([, pathname], index) => {
-    const entryFacts = facts[index];
-    if (entryFacts?.browserHostile) map[pathname] = entryFacts;
-  });
-  return map;
+/** What a scan of a project's local videos finds: the hostile ones for the proxy map, and every readable one's size. */
+export interface ProjectMediaScan {
+  codecMap: MediaCodecMap;
+  /** Root-relative URL pathname -> size, bit depth and bitrate. */
+  sourceFacts: Record<string, PreviewSourceFacts>;
+}
+
+/** Scans composition HTML for local `<video src>` references; a video that can't be probed is omitted. */
+export async function scanProjectMedia(
+  projectDir: string,
+  htmlSources: HtmlSourceLike[],
+  options: ScanProjectMediaCodecMapOptions = {},
+): Promise<ProjectMediaScan> {
+  const scan: ProjectMediaScan = { codecMap: {}, sourceFacts: {} };
+  for (const [pathname, facts] of await probeProjectAssets(projectDir, htmlSources, options)) {
+    if (facts?.browserHostile) scan.codecMap[pathname] = facts;
+    if (facts?.source)
+      scan.sourceFacts[pathname] = {
+        ...facts.source,
+        codec: facts.codecName,
+        ...(facts.hasAlpha ? { hasAlpha: true } : {}),
+      };
+  }
+  return scan;
+}
+
+/** The injection map alone: root-relative URL pathname -> codec facts of the hostile videos. */
+export async function scanProjectMediaCodecMap(
+  projectDir: string,
+  htmlSources: HtmlSourceLike[],
+  options: ScanProjectMediaCodecMapOptions = {},
+): Promise<MediaCodecMap> {
+  return (await scanProjectMedia(projectDir, htmlSources, options)).codecMap;
 }

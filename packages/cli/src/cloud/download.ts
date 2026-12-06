@@ -13,11 +13,12 @@
  * existing destination is replaced only after the download succeeds.
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, lstatSync, renameSync, rmSync, statSync } from "node:fs";
+import { makeOutputFolder } from "../utils/outputFolder.js";
 import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { resolveWritePath } from "@hyperframes/core/atomic-file";
+import { createStagingDir, resolveWritePath } from "@hyperframes/core/atomic-file";
 
 // The first request asks for PART_BYTES; a larger file is split into up to
 // CONNECTIONS ranged GETs. A server that ignores Range answers 200 and is streamed.
@@ -32,6 +33,9 @@ export interface DownloadOptions {
   fetchImpl?: typeof fetch;
   /** Called with (bytes downloaded, total or undefined). */
   onProgress?: (bytes: number, total: number | undefined) => void;
+  partBytes?: number;
+  /** Replace a link at `destPath` with the download instead of writing to the file it points at. */
+  replaceLink?: boolean;
 }
 
 export interface DownloadResult {
@@ -54,6 +58,7 @@ export async function downloadToFile(
   options: DownloadOptions = {},
 ): Promise<DownloadResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
+  const partBytes = options.partBytes ?? PART_BYTES;
   // Cancels the sibling parts when one fails.
   const failFast = new AbortController();
   const signal = options.signal
@@ -61,7 +66,7 @@ export async function downloadToFile(
     : failFast.signal;
   const get = async (range?: string) => fetchImpl(url, { signal, headers: range ? { range } : {} });
 
-  let first = await get(`bytes=0-${PART_BYTES - 1}`);
+  let first = await get(`bytes=0-${partBytes - 1}`);
   // 416 (empty file) or a 206 without a total cannot be split: fetch it whole.
   if (first.status === 416 || (first.status === 206 && contentRangeTotal(first) === undefined)) {
     await first.body?.cancel();
@@ -71,12 +76,13 @@ export async function downloadToFile(
   const ranged = first.status === 206;
   const total = ranged ? contentRangeTotal(first) : contentLength(first);
 
-  mkdirSync(dirname(destPath), { recursive: true });
+  makeOutputFolder(dirname(destPath));
 
-  // Writes through a caller-selected symlink, as before.
-  const destination = resolveWritePath(destPath);
-  const previous = statSync(destination, { throwIfNoEntry: false });
-  const stage = mkdtempSync(join(dirname(destination), ".hf-download-"));
+  const destination = options.replaceLink ? destPath : resolveWritePath(destPath);
+  const previous = options.replaceLink
+    ? lstatSync(destination, { throwIfNoEntry: false })
+    : statSync(destination, { throwIfNoEntry: false });
+  const stage = createStagingDir(dirname(destination), ".hf-download-");
   const stagedFile = join(stage, "download");
   let bytes = 0;
   let firstError: unknown;
@@ -118,10 +124,10 @@ export async function downloadToFile(
     };
     const parts: Promise<void>[] = [];
     if (ranged && total !== undefined) {
-      parts.push(fetchRange(0, Math.min(PART_BYTES, total) - 1, first));
-      const rest = total - PART_BYTES;
-      const size = Math.ceil(rest / Math.min(CONNECTIONS - 1, Math.ceil(rest / PART_BYTES)));
-      for (let start = PART_BYTES; start < total; start += size) {
+      parts.push(fetchRange(0, Math.min(partBytes, total) - 1, first));
+      const rest = total - partBytes;
+      const size = Math.ceil(rest / Math.min(CONNECTIONS - 1, Math.ceil(rest / partBytes)));
+      for (let start = partBytes; start < total; start += size) {
         parts.push(fetchRange(start, Math.min(start + size, total) - 1));
       }
     } else {

@@ -1,23 +1,66 @@
+import { wallClearTimeout, wallSetTimeout } from "./wallClock";
 import { AFTER_FONTS_CLAIM, DEFERRED_FILE, typeAfterFonts } from "../compiler/scriptRuns";
 import { postRuntimeMessage } from "./bridge";
+import { applyTextBindings } from "./applyVariableBindings";
 
 /** Past the 3 s a font-display:block face holds text back, far under the engine's 45 s player-ready wait. */
 export const FONT_WAIT_TIMEOUT_MS = 5000;
 
 (window as unknown as Record<string, unknown>)[AFTER_FONTS_CLAIM] = true;
 
-/** Resolves once the page's web fonts are ready or the timeout passes, reporting faces still loading. */
+/** Past this the scripts run in a document still without layout, as they did before the wait. */
+export const LAYOUT_WAIT_TIMEOUT_MS = 5000;
+
+const hasLayout = (root: Element) => root.getClientRects().length > 0;
+
+// A frame with no layout yet (hidden, or out of process before its size arrives): GSAP caches transforms as none.
+function waitForLayout(): Promise<void> | undefined {
+  const root = document.documentElement;
+  if (!root || typeof ResizeObserver === "undefined" || hasLayout(root)) return undefined;
+  return new Promise((resolve) => {
+    const done = (laidOut: boolean) => {
+      observer.disconnect();
+      wallClearTimeout(timer);
+      if (!laidOut) reportNoLayout();
+      resolve();
+    };
+    const observer = new ResizeObserver(() => hasLayout(root) && done(true));
+    const timer = wallSetTimeout(() => done(false), LAYOUT_WAIT_TIMEOUT_MS);
+    observer.observe(root);
+  });
+}
+
+function reportNoLayout(): void {
+  console.warn(
+    `[hyperframes] no layout after ${LAYOUT_WAIT_TIMEOUT_MS} ms, composition scripts run without it`,
+  );
+  postRuntimeMessage({
+    source: "hf-preview",
+    type: "diagnostic",
+    code: "runtime_layout_wait_timeout",
+    details: { timeoutMs: LAYOUT_WAIT_TIMEOUT_MS },
+  });
+}
+
+/** Resolves once the page has layout and its web fonts are ready, or each timeout passes, reporting what it waited for. */
 export async function waitForFonts(): Promise<void> {
+  const layout = waitForLayout();
+  if (layout) await layout;
   const fonts = document.fonts;
   if (!fonts) return;
-  // Layout starts loading the faces laid-out text uses; with none loading, ready resolves at once.
+  // Layout starts the faces laid-out text uses; load() starts the rest so ready covers them too.
   void document.body?.offsetHeight;
+  for (const face of Array.from(fonts)) {
+    if (face.status === "unloaded") void face.load().catch(() => {});
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = await Promise.race([
     fonts.ready.then(() => false),
-    new Promise<boolean>((resolve) => (timer = setTimeout(resolve, FONT_WAIT_TIMEOUT_MS, true))),
+    new Promise<boolean>(
+      (resolve) => (timer = wallSetTimeout(resolve, FONT_WAIT_TIMEOUT_MS, true)),
+    ),
   ]);
-  clearTimeout(timer);
+  wallClearTimeout(timer);
   if (!timedOut) return;
   const loadingFamilies = [
     ...new Set(
@@ -115,19 +158,22 @@ function afterQueuedModules(): Promise<unknown> {
   const ran = new Promise((resolve) =>
     document.addEventListener("hf-after-fonts-modules", resolve, { once: true }),
   );
-  document.body.appendChild(sentinel);
+  const host = document.body ?? document.documentElement;
+  if (!host) return Promise.resolve();
+  host.appendChild(sentinel);
   return ran.then(() => sentinel.remove());
 }
 
 /**
- * Once fonts are ready, runs each script in its own place in parser order (classic, then module and
- * deferred), calls `afterRun`, then the load listeners the scripts added after those events passed.
+ * Once fonts are ready and variable text is bound, runs each script in its own place in parser order (classic,
+ * then module and deferred), calls `afterRun`, then the load listeners the scripts added after those events passed.
  */
 export async function runScriptsAfterFonts(
   scripts: readonly Element[],
   afterRun?: () => void,
 ): Promise<void> {
   await waitForFonts();
+  applyTextBindings(document);
   const isLate = (el: Element) => typeAfterFonts(el) === "module" || el.matches(DEFERRED_FILE);
   const held: HeldListener[] = [];
   const release = [document, window].map((target) => holdPassedLoadEvents(target, held));
