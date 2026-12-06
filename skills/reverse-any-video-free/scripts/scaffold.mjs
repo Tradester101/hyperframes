@@ -178,9 +178,14 @@ function main() {
   }
   mkdirSync(join(dir, "compositions"), { recursive: true });
   const written = [];
-  const write = (path, text) => {
-    if (existsSync(path) && !values.force && !path.endsWith("index.html")) return;
-    writeFileSync(path, text);
+  // A built scene is kept unless --force: "wx" creates only, so nothing sits between check and write.
+  const write = (path, text, keep) => {
+    try {
+      writeFileSync(path, text, { flag: keep ? "wx" : "w" });
+    } catch (error) {
+      if (keep && error?.code === "EEXIST") return;
+      throw error;
+    }
     written.push(path);
   };
   write(
@@ -195,6 +200,7 @@ function main() {
       hasAudio: probe.audio !== false,
       shots,
     }),
+    false,
   );
   shots.forEach((shot, i) => {
     const id = `shot-${pad(i + 1)}`;
@@ -202,6 +208,7 @@ function main() {
     write(
       join(dir, "compositions", `${id}.html`),
       shotHtml({ id, width: probe.width, height: probe.height, length }),
+      !values.force,
     );
   });
   console.log(
