@@ -7,8 +7,9 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+
+import { isMainModule } from "./lib/main-module.mjs";
 
 /** Parse "30", "29.97" or "30000/1001" into a number of frames per second. */
 export function parseFps(text) {
@@ -223,7 +224,7 @@ function main() {
   );
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isMainModule(import.meta.url)) {
   try {
     main();
   } catch (error) {
