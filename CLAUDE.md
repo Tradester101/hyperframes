@@ -29,6 +29,7 @@ Make any video by asking for it; the `/hyperframes` skill carries the render con
 - `/figma` — bring Figma into a video: rendered assets, brand tokens, components, storyboard frames as reconstructed motion, shaders and connector-assisted motion. Use when the person asks to use a Figma design, frame, logo or brand in a video; a bare figma.com link is not that ask.
 - `/slideshow` — a presentation, pitch deck or interactive deck with discrete slides, fragment reveals, branching, hotspot navigation and presenter mode with speaker notes; also converts an existing page into a deck. Output is a navigable deck, not a rendered MP4.
 - `/remotion-to-hyperframes` — bring existing video code or footage into HyperFrames (Remotion first; also Motion Canvas, Lottie, Three.js, canvas, or renders from other tools) and verify it frame by frame against the original.
+- `/reverse-any-video-free` — fork-only, installs on demand: rebuild a video file as an editable HyperFrames project with free, local tools only (no HyperFrames Pro, no HeyGen credits), checked against the original frame by frame. People and painted shots keep the original footage instead of a HeyGen re-shoot.
 
 ## Skill catalog maintenance
 
