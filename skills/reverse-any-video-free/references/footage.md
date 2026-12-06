@@ -19,7 +19,7 @@ Text, captions, stickers and logos burned into the footage are rebuilt in HTML o
     -c:v libx264 -crf 14 -pix_fmt yuv420p -an assets/shots/shot-NN-clean.mp4
   ```
 
-  Box coordinates are in the clip's pixels and `A`, `B` in the clip's own seconds (shot time, not film time). Pad each box by 4–8 px. `delogo` smears; that is fine under rebuilt text that covers the same box, and wrong anywhere it shows.
+  Box coordinates are in the clip's pixels and `A`, `B` in the clip's own seconds (shot time, not film time). Pad each box by 4–8 px and make it cover the whole line, descenders and shadow included: `delogo` fills from the box's border, so a border that crosses a letter leaves a bright streak. `delogo` smears; that is fine under rebuilt text that covers the same box, and wrong anywhere it shows.
 
 - **A still background behind the text** (the camera does not move): a clean plate from frames where the text is absent (a temporal median, `ffmpeg -i shot.mp4 -vf "tmix=frames=15"` over a still stretch, or `cv2.inpaint` on one frame) laid over the text box, under the rebuilt text.
 - **Large text across a moving person:** cleaning costs more than it gives. Keep it in the footage, do not rebuild it on top, and list it in `REVERSE.md` as burned in.

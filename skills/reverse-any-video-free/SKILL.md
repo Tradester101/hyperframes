@@ -27,7 +27,7 @@ Speak to the person in their language, warm and short, with no file paths or too
 - The sound is the original's: one `<audio>` of the original file, never extracted or re-encoded; every `<video>` clip is `muted`.
 - Read consecutive frames wherever something changes: each cut, entrance, exit and transition, a few frames either side (`npx hyperframes measure frames <video> --range a,b --roi x,y,w,h`). `npx hyperframes measure events <video> --map` lists every appear, disappear, flash and change with its frame; `measure frames <video> --events` gives a strip for each. Sheets a second apart miss 1–3-frame timing, direction, blurs and one-frame flashes.
 - Moves: `npx hyperframes measure curve <video> --start a --end b --roi <box>` fits the ease, duration and overshoot of one element's move; use what it prints, not a guessed `power2`.
-- Colours: `npx hyperframes measure look <video> --at t --grid 8x6` for the backdrop; `measure ink <video> --at t --roi <box>` for a line of text's ink box and colour.
+- Colours: `npx hyperframes measure look <video> --at t --grid 8x6` for the backdrop; `measure ink <video> --at t --roi <box>` for a line of text's ink box and colour. Over busy footage `measure ink` can return the whole region as ink; then threshold the text's own colour (white text: every channel above about 235) on a frame and on your `snapshot --at t` at the same moment, compare each line's top, bottom, left and right, and adjust `font-size`, `top`, `line-height` and `letter-spacing` until they agree within 3 px. Two or three rounds usually do it.
 
 ## Every layer
 
